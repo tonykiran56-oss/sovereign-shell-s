@@ -1,0 +1,543 @@
+package com.example.ui
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.outlined.ClearAll
+import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.WifiOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
+import com.example.model.ModelTransferState
+import com.example.ui.components.BackendSectionCard
+import com.example.ui.components.MetricsSectionCard
+import com.example.ui.components.ModelSectionCard
+import com.example.ui.theme.SovereignTheme
+
+@Composable
+fun BenchmarkScreen(
+  viewModel: BenchmarkViewModel,
+  modifier: Modifier = Modifier,
+) {
+  val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+  val context = LocalContext.current
+  val snackbarHostState = remember { SnackbarHostState() }
+  val scrollState = rememberScrollState()
+
+  val reportCopiedMsg = stringResource(R.string.msg_report_copied)
+
+  val documentPickerLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocument(),
+  ) { uri ->
+    if (uri != null) {
+      viewModel.importModel(uri)
+    }
+  }
+
+  LaunchedEffect(uiState.transientMessage) {
+    val msg = uiState.transientMessage
+    if (!msg.isNullOrBlank()) {
+      snackbarHostState.showSnackbar(msg)
+      viewModel.consumeTransientMessage()
+    }
+  }
+
+  val isNetworkActive = uiState.transferState is ModelTransferState.Downloading
+
+  Scaffold(
+    modifier = modifier.fillMaxSize(),
+    containerColor = MaterialTheme.colorScheme.background,
+    contentWindowInsets = WindowInsets.safeDrawing,
+    snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+    bottomBar = {
+      PromptComposerBar(
+        promptText = uiState.promptText,
+        isGenerating = uiState.isGenerating,
+        canSend = uiState.isEngineLoaded && !uiState.isGenerating,
+        onPromptChange = viewModel::updatePrompt,
+        onSend = viewModel::sendPrompt,
+        onStop = viewModel::stopGeneration,
+      )
+    },
+  ) { innerPadding ->
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(
+          brush = Brush.verticalGradient(
+            colors = listOf(
+              MaterialTheme.colorScheme.background,
+              MaterialTheme.colorScheme.surface.copy(alpha = 0.65f),
+              MaterialTheme.colorScheme.background,
+            ),
+          ),
+        )
+        .padding(innerPadding),
+      contentAlignment = Alignment.TopCenter,
+    ) {
+      Column(
+        modifier = Modifier
+          .fillMaxSize()
+          .widthIn(max = 720.dp)
+          .verticalScroll(scrollState)
+          .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+      ) {
+        ScreenHeader(
+          transferState = uiState.transferState,
+          isNetworkActive = isNetworkActive,
+        )
+
+        ModelSectionCard(
+          modelSpec = uiState.modelSpec,
+          localModel = uiState.localModel,
+          availableStorageBytes = uiState.availableStorageBytes,
+          transferState = uiState.transferState,
+          onStartOrResumeDownload = viewModel::startOrResumeDownload,
+          onPauseDownload = viewModel::pauseDownload,
+          onImportClick = { documentPickerLauncher.launch(arrayOf("*/*")) },
+          onDeleteModel = viewModel::deleteModelFile,
+          onDeletePartial = viewModel::deletePartialFile,
+        )
+
+        BackendSectionCard(
+          selectedBackend = uiState.selectedBackend,
+          engineState = uiState.engineState,
+          canLoadModel = !uiState.localModel.absolutePath.isNullOrBlank() && !uiState.isTransferring,
+          onSelectBackend = viewModel::selectBackend,
+          onLoadEngine = { viewModel.loadEngine() },
+          onUnloadEngine = viewModel::unloadEngine,
+          onSwitchToCpu = viewModel::switchToCpuAndLoad,
+        )
+
+        MetricsSectionCard(
+          metrics = uiState.metrics,
+          onCopyReport = {
+            val report = viewModel.buildDiagnosticReport()
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("Sovereign Shell S Report", report))
+            viewModel.notifyMessage(reportCopiedMsg)
+          },
+        )
+
+        OutputConsoleCard(
+          responseText = uiState.responseText,
+          isGenerating = uiState.isGenerating,
+          wasStopped = uiState.metrics.wasStoppedByUser,
+          onClearOutput = viewModel::clearOutput,
+        )
+
+        Spacer(Modifier.height(8.dp))
+      }
+    }
+  }
+}
+
+@Composable
+private fun ScreenHeader(
+  transferState: ModelTransferState,
+  isNetworkActive: Boolean,
+) {
+  val semantic = SovereignTheme.semanticColors
+  val pillColor by animateColorAsState(
+    targetValue = if (isNetworkActive) {
+      semantic.warningContainer
+    } else {
+      MaterialTheme.colorScheme.primaryContainer
+    },
+    label = "status_pill_bg",
+  )
+  val pillContentColor by animateColorAsState(
+    targetValue = if (isNetworkActive) {
+      semantic.warning
+    } else {
+      MaterialTheme.colorScheme.primary
+    },
+    label = "status_pill_fg",
+  )
+
+  Row(
+    modifier = Modifier
+      .fillMaxWidth()
+      .padding(top = 4.dp, bottom = 2.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.SpaceBetween,
+  ) {
+    Row(
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(10.dp),
+      modifier = Modifier.weight(1f),
+    ) {
+      Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.primaryContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+        modifier = Modifier.size(40.dp),
+      ) {
+        Box(contentAlignment = Alignment.Center) {
+          Icon(
+            imageVector = Icons.Outlined.Shield,
+            contentDescription = stringResource(R.string.cd_status_shield),
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(22.dp),
+          )
+        }
+      }
+      Column {
+        Text(
+          text = stringResource(R.string.app_name),
+          style = MaterialTheme.typography.headlineSmall,
+          color = MaterialTheme.colorScheme.onBackground,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+          text = stringResource(R.string.stage_badge),
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
+        )
+      }
+    }
+
+    Surface(
+      color = pillColor,
+      shape = RoundedCornerShape(20.dp),
+    ) {
+      Row(
+        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+      ) {
+        if (!isNetworkActive && transferState !is ModelTransferState.Verifying) {
+          Icon(
+            imageVector = Icons.Rounded.WifiOff,
+            contentDescription = null,
+            tint = pillContentColor,
+            modifier = Modifier.size(13.dp),
+          )
+        }
+        Text(
+          text = when (transferState) {
+            is ModelTransferState.Downloading -> stringResource(R.string.status_network_download)
+            is ModelTransferState.Verifying -> stringResource(R.string.status_verifying)
+            is ModelTransferState.Importing -> stringResource(R.string.status_importing)
+            else -> stringResource(R.string.status_offline)
+          },
+          style = MaterialTheme.typography.labelSmall,
+          color = pillContentColor,
+          maxLines = 1,
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun OutputConsoleCard(
+  responseText: String,
+  isGenerating: Boolean,
+  wasStopped: Boolean,
+  onClearOutput: () -> Unit,
+) {
+  val semantic = SovereignTheme.semanticColors
+
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    shape = MaterialTheme.shapes.large,
+    color = MaterialTheme.colorScheme.surface,
+    border = BorderStroke(1.dp, semantic.borderSubtle),
+  ) {
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(16.dp),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Text(
+            text = stringResource(R.string.section_output_title),
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+          )
+          when {
+            isGenerating -> OutputBadge(
+              text = stringResource(R.string.output_generating_badge),
+              color = MaterialTheme.colorScheme.primary,
+              container = MaterialTheme.colorScheme.primaryContainer,
+              showDot = true,
+            )
+            wasStopped -> OutputBadge(
+              text = stringResource(R.string.output_stopped_badge),
+              color = semantic.warning,
+              container = semantic.warningContainer,
+            )
+            responseText.isNotEmpty() -> OutputBadge(
+              text = stringResource(R.string.output_done_badge),
+              color = MaterialTheme.colorScheme.secondary,
+              container = MaterialTheme.colorScheme.secondaryContainer,
+            )
+          }
+        }
+
+        if (responseText.isNotEmpty() && !isGenerating) {
+          IconButton(
+            onClick = onClearOutput,
+            modifier = Modifier.testTag("clear_output_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Outlined.ClearAll,
+              contentDescription = stringResource(R.string.cd_clear_output_icon),
+              tint = MaterialTheme.colorScheme.onSurfaceVariant,
+              modifier = Modifier.size(20.dp),
+            )
+          }
+        }
+      }
+
+      Surface(
+        modifier = Modifier
+          .fillMaxWidth()
+          .heightIn(min = 128.dp),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.background,
+        border = BorderStroke(1.dp, semantic.borderSubtle),
+      ) {
+        Box(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(14.dp),
+        ) {
+          if (responseText.isEmpty() && !isGenerating) {
+            Text(
+              text = stringResource(R.string.output_placeholder),
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          } else {
+            SelectionContainer {
+              Text(
+                text = responseText,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onBackground,
+                modifier = Modifier.testTag("response_output_text"),
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun OutputBadge(
+  text: String,
+  color: androidx.compose.ui.graphics.Color,
+  container: androidx.compose.ui.graphics.Color,
+  showDot: Boolean = false,
+) {
+  Surface(
+    color = container,
+    shape = RoundedCornerShape(6.dp),
+  ) {
+    Row(
+      modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+      if (showDot) {
+        Box(
+          modifier = Modifier
+            .size(6.dp)
+            .clip(CircleShape)
+            .background(color),
+        )
+      }
+      Text(
+        text = text,
+        style = MaterialTheme.typography.labelSmall,
+        color = color,
+        maxLines = 1,
+      )
+    }
+  }
+}
+
+@Composable
+private fun PromptComposerBar(
+  promptText: String,
+  isGenerating: Boolean,
+  canSend: Boolean,
+  onPromptChange: (String) -> Unit,
+  onSend: () -> Unit,
+  onStop: () -> Unit,
+) {
+  val semantic = SovereignTheme.semanticColors
+
+  Surface(
+    modifier = Modifier
+      .fillMaxWidth()
+      .imePadding(),
+    color = MaterialTheme.colorScheme.surface,
+    border = BorderStroke(1.dp, semantic.borderSubtle),
+    tonalElevation = 2.dp,
+  ) {
+    Box(
+      modifier = Modifier
+        .fillMaxWidth()
+        .navigationBarsPadding(),
+      contentAlignment = Alignment.Center,
+    ) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .widthIn(max = 720.dp)
+          .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        OutlinedTextField(
+          value = promptText,
+          onValueChange = onPromptChange,
+          placeholder = {
+            Text(
+              text = stringResource(R.string.prompt_placeholder),
+              style = MaterialTheme.typography.bodyMedium,
+            )
+          },
+          maxLines = 4,
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("prompt_input"),
+          shape = MaterialTheme.shapes.medium,
+          colors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = MaterialTheme.colorScheme.primary,
+            unfocusedBorderColor = MaterialTheme.colorScheme.outline,
+            focusedContainerColor = MaterialTheme.colorScheme.background,
+            unfocusedContainerColor = MaterialTheme.colorScheme.background,
+          ),
+        )
+
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          Button(
+            onClick = onSend,
+            enabled = canSend && promptText.isNotBlank(),
+            modifier = Modifier
+              .weight(1f)
+              .height(48.dp)
+              .testTag("send_button"),
+            shape = MaterialTheme.shapes.medium,
+            contentPadding = PaddingValues(horizontal = 16.dp),
+          ) {
+            Icon(
+              imageVector = Icons.AutoMirrored.Rounded.Send,
+              contentDescription = stringResource(R.string.cd_send_icon),
+              modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+              text = stringResource(R.string.btn_send),
+              maxLines = 1,
+            )
+          }
+
+          // Stop button is always visible and accessible per specification rule 3.
+          Button(
+            onClick = onStop,
+            enabled = isGenerating,
+            colors = ButtonDefaults.buttonColors(
+              containerColor = MaterialTheme.colorScheme.error,
+              contentColor = MaterialTheme.colorScheme.onError,
+              disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+              disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            ),
+            modifier = Modifier
+              .height(48.dp)
+              .widthIn(min = 112.dp)
+              .testTag("stop_button"),
+            shape = MaterialTheme.shapes.medium,
+            contentPadding = PaddingValues(horizontal = 16.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.Stop,
+              contentDescription = stringResource(R.string.cd_stop_icon),
+              modifier = Modifier.size(20.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+              text = stringResource(R.string.btn_stop),
+              maxLines = 1,
+            )
+          }
+        }
+      }
+    }
+  }
+}

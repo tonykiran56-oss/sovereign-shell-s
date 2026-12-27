@@ -1,0 +1,6 @@
+{
+  "name": "Sovereign Shell S",
+  "description": "Локальный ИИ-ассистент на движке LiteRT-LM (Этап 1: прототип для замера производительности).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

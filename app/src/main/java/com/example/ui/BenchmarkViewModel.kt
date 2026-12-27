@@ -1,0 +1,527 @@
+package com.example.ui
+
+import android.app.Application
+import android.net.Uri
+import android.os.Build
+import android.os.SystemClock
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
+import com.example.data.ModelManager
+import com.example.data.TransferEvent
+import com.example.engine.EngineLoadException
+import com.example.engine.LiteRtEngine
+import com.example.engine.LlmEngine
+import com.example.model.BenchmarkMetrics
+import com.example.model.BenchmarkReportFormatter
+import com.example.model.ComputeBackend
+import com.example.model.DeviceInfo
+import com.example.model.EngineState
+import com.example.model.LocalModelInfo
+import com.example.model.ModelSpec
+import com.example.model.ModelTransferState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class BenchmarkUiState(
+  val modelSpec: ModelSpec = ModelSpec.GEMMA_4_E2B_IT,
+  val localModel: LocalModelInfo = LocalModelInfo(),
+  val availableStorageBytes: Long = 0L,
+  val transferState: ModelTransferState = ModelTransferState.Idle,
+  val selectedBackend: ComputeBackend = ComputeBackend.CPU,
+  val engineState: EngineState = EngineState.Unloaded,
+  val promptText: String = "",
+  val responseText: String = "",
+  val metrics: BenchmarkMetrics = BenchmarkMetrics(),
+  val lastErrorText: String? = null,
+  val transientMessage: String? = null,
+) {
+  val isGenerating: Boolean
+    get() = engineState is EngineState.Generating
+
+  val isTransferring: Boolean
+    get() = transferState is ModelTransferState.CheckingSpace ||
+      transferState is ModelTransferState.Downloading ||
+      transferState is ModelTransferState.Verifying ||
+      transferState is ModelTransferState.Importing
+
+  val isEngineLoaded: Boolean
+    get() = engineState is EngineState.Ready || engineState is EngineState.Generating
+}
+
+class BenchmarkViewModel(
+  application: Application,
+) : AndroidViewModel(application) {
+
+  private val modelManager = ModelManager(application.applicationContext)
+  private val llmEngine: LlmEngine = LiteRtEngine(application.applicationContext)
+
+  private val deviceInfo = DeviceInfo(
+    manufacturer = Build.MANUFACTURER.orEmpty(),
+    model = Build.MODEL.orEmpty(),
+    androidRelease = Build.VERSION.RELEASE.orEmpty(),
+    sdkInt = Build.VERSION.SDK_INT,
+    supportedAbis = Build.SUPPORTED_ABIS.joinToString(", ").ifBlank { "unknown" },
+    appVersion = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+  )
+
+  private val _uiState = MutableStateFlow(
+    BenchmarkUiState(
+      localModel = modelManager.inspectLocalModel(),
+      availableStorageBytes = modelManager.getAvailableStorageBytes(),
+    ),
+  )
+  val uiState: StateFlow<BenchmarkUiState> = _uiState.asStateFlow()
+
+  private var transferJob: Job? = null
+  private var engineLoadJob: Job? = null
+  private var generationJob: Job? = null
+
+  fun refreshStorageAndModel() {
+    _uiState.update { state ->
+      state.copy(
+        localModel = modelManager.inspectLocalModel(),
+        availableStorageBytes = modelManager.getAvailableStorageBytes(),
+      )
+    }
+  }
+
+  fun startOrResumeDownload(forceRestart: Boolean = false) {
+    if (transferJob?.isActive == true) return
+
+    transferJob = viewModelScope.launch {
+      if (_uiState.value.isEngineLoaded || _uiState.value.isGenerating) {
+        stopGenerationAndWait()
+        llmEngine.close()
+        _uiState.update {
+          it.copy(
+            engineState = EngineState.Unloaded,
+            metrics = it.metrics.copy(actualBackend = null, engineLoadMs = null),
+          )
+        }
+      }
+
+      modelManager.downloadModel(forceRestart = forceRestart).collect { event ->
+        when (event) {
+          is TransferEvent.StateChanged -> {
+            _uiState.update { state ->
+              val updatedError = (event.state as? ModelTransferState.Error)?.message ?: state.lastErrorText
+              state.copy(
+                transferState = event.state,
+                availableStorageBytes = modelManager.getAvailableStorageBytes(),
+                lastErrorText = if (event.state is ModelTransferState.Downloading) null else updatedError,
+              )
+            }
+          }
+          is TransferEvent.Completed -> {
+            _uiState.update { state ->
+              state.copy(
+                localModel = event.info,
+                transferState = ModelTransferState.Idle,
+                availableStorageBytes = modelManager.getAvailableStorageBytes(),
+                lastErrorText = null,
+                transientMessage = "Модель готова и проверена по SHA256",
+              )
+            }
+          }
+        }
+      }
+
+      // Refresh partial byte count if download stopped early.
+      _uiState.update { state ->
+        state.copy(
+          localModel = modelManager.inspectLocalModel(),
+          availableStorageBytes = modelManager.getAvailableStorageBytes(),
+        )
+      }
+    }
+  }
+
+  fun pauseDownload() {
+    transferJob?.cancel()
+    transferJob = null
+    _uiState.update { state ->
+      val local = modelManager.inspectLocalModel()
+      state.copy(
+        localModel = local,
+        transferState = if (local.partialBytes > 0L) {
+          ModelTransferState.Paused(local.partialBytes, state.modelSpec.expectedSizeBytes)
+        } else {
+          ModelTransferState.Idle
+        },
+        availableStorageBytes = modelManager.getAvailableStorageBytes(),
+        transientMessage = "Скачивание приостановлено. Прогресс сохранён.",
+      )
+    }
+  }
+
+  fun importModel(uri: Uri) {
+    if (transferJob?.isActive == true) {
+      _uiState.update { it.copy(transientMessage = "Дождитесь завершения текущей операции с файлом.") }
+      return
+    }
+
+    transferJob = viewModelScope.launch {
+      if (_uiState.value.isEngineLoaded || _uiState.value.isGenerating) {
+        stopGenerationAndWait()
+        llmEngine.close()
+        _uiState.update {
+          it.copy(
+            engineState = EngineState.Unloaded,
+            metrics = it.metrics.copy(actualBackend = null, engineLoadMs = null),
+          )
+        }
+      }
+
+      modelManager.importModelFromUri(uri).collect { event ->
+        when (event) {
+          is TransferEvent.StateChanged -> {
+            _uiState.update { state ->
+              val err = (event.state as? ModelTransferState.Error)?.message ?: state.lastErrorText
+              state.copy(
+                transferState = event.state,
+                availableStorageBytes = modelManager.getAvailableStorageBytes(),
+                lastErrorText = if (event.state is ModelTransferState.Importing) null else err,
+              )
+            }
+          }
+          is TransferEvent.Completed -> {
+            _uiState.update { state ->
+              state.copy(
+                localModel = event.info,
+                transferState = ModelTransferState.Idle,
+                availableStorageBytes = modelManager.getAvailableStorageBytes(),
+                lastErrorText = null,
+                transientMessage = "Импортировано: ${event.info.fileName}",
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+
+  fun deleteModelFile() {
+    viewModelScope.launch {
+      transferJob?.cancel()
+      transferJob?.join()
+      stopGenerationAndWait()
+      llmEngine.close()
+      modelManager.deleteActiveModel()
+      modelManager.deletePartialFile()
+      _uiState.update { state ->
+        state.copy(
+          localModel = modelManager.inspectLocalModel(),
+          availableStorageBytes = modelManager.getAvailableStorageBytes(),
+          transferState = ModelTransferState.Idle,
+          engineState = EngineState.Unloaded,
+          metrics = BenchmarkMetrics(),
+          responseText = "",
+          lastErrorText = null,
+          transientMessage = "Файл модели удалён",
+        )
+      }
+    }
+  }
+
+  fun deletePartialFile() {
+    transferJob?.cancel()
+    modelManager.deletePartialFile()
+    _uiState.update { state ->
+      state.copy(
+        localModel = modelManager.inspectLocalModel(),
+        availableStorageBytes = modelManager.getAvailableStorageBytes(),
+        transferState = ModelTransferState.Idle,
+        transientMessage = "Временный файл удалён",
+      )
+    }
+  }
+
+  fun selectBackend(backend: ComputeBackend) {
+    if (_uiState.value.selectedBackend == backend && _uiState.value.engineState !is EngineState.Error) {
+      return
+    }
+    if (_uiState.value.isGenerating) {
+      _uiState.update { it.copy(transientMessage = "Сначала остановите генерацию.") }
+      return
+    }
+    viewModelScope.launch {
+      if (llmEngine.isInitialized && llmEngine.activeBackend != backend) {
+        llmEngine.close()
+      }
+      _uiState.update { state ->
+        state.copy(
+          selectedBackend = backend,
+          engineState = EngineState.Unloaded,
+          metrics = state.metrics.copy(
+            engineLoadMs = null,
+            actualBackend = null,
+          ),
+          lastErrorText = null,
+        )
+      }
+    }
+  }
+
+  fun loadEngine(targetBackend: ComputeBackend = _uiState.value.selectedBackend) {
+    if (engineLoadJob?.isActive == true) return
+    val modelPath = _uiState.value.localModel.absolutePath
+    if (modelPath.isNullOrBlank()) {
+      _uiState.update {
+        it.copy(transientMessage = "Сначала скачайте или импортируйте файл .litertlm.")
+      }
+      return
+    }
+    if (_uiState.value.isTransferring) {
+      _uiState.update {
+        it.copy(transientMessage = "Дождитесь завершения операции с файлом модели.")
+      }
+      return
+    }
+
+    engineLoadJob = viewModelScope.launch {
+      stopGenerationAndWait()
+      _uiState.update {
+        it.copy(
+          selectedBackend = targetBackend,
+          engineState = EngineState.Loading(targetBackend),
+          lastErrorText = null,
+        )
+      }
+
+      try {
+        val loadDurationMs = llmEngine.load(modelPath = modelPath, backend = targetBackend)
+        val actualBackendLabel = llmEngine.activeBackend?.label ?: targetBackend.label
+        _uiState.update { state ->
+          state.copy(
+            engineState = EngineState.Ready(targetBackend, loadDurationMs),
+            metrics = state.metrics.copy(
+              engineLoadMs = loadDurationMs,
+              actualBackend = actualBackendLabel,
+            ),
+            lastErrorText = null,
+          )
+        }
+      } catch (ce: CancellationException) {
+        _uiState.update { it.copy(engineState = EngineState.Unloaded) }
+        throw ce
+      } catch (e: EngineLoadException) {
+        // Explicit error reporting: NEVER switch GPU -> CPU silently.
+        _uiState.update { state ->
+          state.copy(
+            engineState = EngineState.Error(
+              backend = e.backend,
+              message = e.message,
+              offerCpuSwitch = e.backend == ComputeBackend.GPU,
+            ),
+            metrics = state.metrics.copy(
+              engineLoadMs = null,
+              actualBackend = null,
+            ),
+            lastErrorText = e.message,
+          )
+        }
+      } catch (t: Throwable) {
+        val msg = t.message?.takeIf { it.isNotBlank() } ?: t::class.java.simpleName
+        _uiState.update { state ->
+          state.copy(
+            engineState = EngineState.Error(
+              backend = targetBackend,
+              message = "Ошибка загрузки ${targetBackend.label}: $msg",
+              offerCpuSwitch = targetBackend == ComputeBackend.GPU,
+            ),
+            metrics = state.metrics.copy(
+              engineLoadMs = null,
+              actualBackend = null,
+            ),
+            lastErrorText = msg,
+          )
+        }
+      }
+    }
+  }
+
+  fun switchToCpuAndLoad() {
+    loadEngine(ComputeBackend.CPU)
+  }
+
+  fun unloadEngine() {
+    viewModelScope.launch {
+      engineLoadJob?.cancel()
+      stopGenerationAndWait()
+      llmEngine.close()
+      _uiState.update { state ->
+        state.copy(
+          engineState = EngineState.Unloaded,
+          metrics = state.metrics.copy(
+            engineLoadMs = null,
+            actualBackend = null,
+          ),
+        )
+      }
+    }
+  }
+
+  fun updatePrompt(text: String) {
+    _uiState.update { it.copy(promptText = text) }
+  }
+
+  fun clearOutput() {
+    if (_uiState.value.isGenerating) return
+    _uiState.update { state ->
+      state.copy(
+        responseText = "",
+        metrics = state.metrics.copy(
+          timeToFirstTokenMs = null,
+          totalGenerationMs = null,
+          responseCharCount = 0,
+          wasStoppedByUser = false,
+        ),
+      )
+    }
+  }
+
+  fun sendPrompt() {
+    val prompt = _uiState.value.promptText.trim()
+    if (prompt.isEmpty()) {
+      _uiState.update { it.copy(transientMessage = "Введите текст запроса.") }
+      return
+    }
+    if (!llmEngine.isInitialized) {
+      _uiState.update { it.copy(transientMessage = "Движок не загружен. Нажмите «Загрузить движок».") }
+      return
+    }
+    if (_uiState.value.isGenerating) {
+      return
+    }
+
+    val activeBackend = llmEngine.activeBackend ?: _uiState.value.selectedBackend
+    val loadDuration = (_uiState.value.engineState as? EngineState.Ready)?.loadDurationMs
+      ?: _uiState.value.metrics.engineLoadMs
+
+    generationJob = viewModelScope.launch {
+      val startMs = SystemClock.elapsedRealtime()
+      var firstTokenMs: Long? = null
+      val accumulated = StringBuilder()
+      var stoppedByUser = false
+
+      _uiState.update { state ->
+        state.copy(
+          engineState = EngineState.Generating(activeBackend),
+          responseText = "",
+          lastErrorText = null,
+          metrics = BenchmarkMetrics(
+            engineLoadMs = loadDuration,
+            timeToFirstTokenMs = null,
+            totalGenerationMs = null,
+            responseCharCount = 0,
+            actualBackend = activeBackend.label,
+            wasStoppedByUser = false,
+          ),
+        )
+      }
+
+      try {
+        llmEngine.generate(prompt).collect { chunk ->
+          val now = SystemClock.elapsedRealtime()
+          if (firstTokenMs == null) {
+            firstTokenMs = now - startMs
+          }
+          accumulated.append(chunk)
+          _uiState.update { state ->
+            state.copy(
+              responseText = accumulated.toString(),
+              metrics = state.metrics.copy(
+                timeToFirstTokenMs = firstTokenMs,
+                totalGenerationMs = now - startMs,
+                responseCharCount = accumulated.length,
+              ),
+            )
+          }
+        }
+      } catch (_: CancellationException) {
+        stoppedByUser = true
+      } catch (t: Throwable) {
+        val msg = t.message?.takeIf { it.isNotBlank() } ?: t::class.java.simpleName
+        _uiState.update { state ->
+          state.copy(
+            lastErrorText = "Ошибка генерации: $msg",
+            transientMessage = "Ошибка генерации: $msg",
+          )
+        }
+      } finally {
+        val totalMs = SystemClock.elapsedRealtime() - startMs
+        val currentLoadMs = loadDuration ?: 0L
+        val nextEngineState = if (llmEngine.isInitialized) {
+          EngineState.Ready(activeBackend, currentLoadMs)
+        } else {
+          EngineState.Unloaded
+        }
+        _uiState.update { state ->
+          state.copy(
+            engineState = nextEngineState,
+            metrics = state.metrics.copy(
+              timeToFirstTokenMs = firstTokenMs,
+              totalGenerationMs = totalMs,
+              responseCharCount = accumulated.length,
+              actualBackend = activeBackend.label,
+              wasStoppedByUser = stoppedByUser,
+            ),
+          )
+        }
+      }
+    }
+  }
+
+  fun stopGeneration() {
+    llmEngine.cancel()
+    generationJob?.cancel()
+  }
+
+  fun buildDiagnosticReport(): String {
+    val state = _uiState.value
+    return BenchmarkReportFormatter.buildReport(
+      deviceInfo = deviceInfo,
+      modelInfo = state.localModel,
+      requestedBackend = state.selectedBackend,
+      metrics = state.metrics,
+      errorText = state.lastErrorText,
+    )
+  }
+
+  fun notifyMessage(message: String) {
+    _uiState.update { it.copy(transientMessage = message) }
+  }
+
+  fun consumeTransientMessage() {
+    _uiState.update { it.copy(transientMessage = null) }
+  }
+
+  private suspend fun stopGenerationAndWait() {
+    val job = generationJob
+    if (job?.isActive == true) {
+      llmEngine.cancel()
+      job.cancel()
+      job.join()
+    }
+    generationJob = null
+  }
+
+  override fun onCleared() {
+    transferJob?.cancel()
+    engineLoadJob?.cancel()
+    llmEngine.cancel()
+    generationJob?.cancel()
+    // Best-effort async close without blocking main thread.
+    val engineRef = llmEngine
+    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+      engineRef.close()
+    }
+    super.onCleared()
+  }
+}

@@ -1,0 +1,154 @@
+package com.example.model
+
+import java.util.Locale
+
+data class ModelSpec(
+  val displayName: String,
+  val fileName: String,
+  val downloadUrl: String,
+  val expectedSizeBytes: Long,
+  val expectedSha256: String,
+  val license: String,
+) {
+  companion object {
+    val GEMMA_4_E2B_IT = ModelSpec(
+      displayName = "Gemma 4 E2B IT",
+      fileName = "gemma-4-E2B-it.litertlm",
+      downloadUrl = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/2d74ac41a33d7da82f39f7d5720a04c68514a103/gemma-4-E2B-it.litertlm",
+      expectedSizeBytes = 2_588_147_712L,
+      expectedSha256 = "181938105e0eefd105961417e8da75903eacda102c4fce9ce90f50b97139a63c",
+      license = "Apache-2.0",
+    )
+  }
+}
+
+enum class ComputeBackend(val label: String) {
+  CPU("CPU"),
+  GPU("GPU"),
+}
+
+enum class ModelVerificationStatus {
+  MISSING,
+  PARTIAL,
+  VERIFIED,
+  CUSTOM_HASH_COMPUTED,
+  HASH_MISMATCH,
+}
+
+data class LocalModelInfo(
+  val fileName: String = ModelSpec.GEMMA_4_E2B_IT.fileName,
+  val absolutePath: String? = null,
+  val sizeBytes: Long = 0L,
+  val partialBytes: Long = 0L,
+  val sha256: String? = null,
+  val verificationStatus: ModelVerificationStatus = ModelVerificationStatus.MISSING,
+  val isImported: Boolean = false,
+)
+
+sealed interface ModelTransferState {
+  data object Idle : ModelTransferState
+  data object CheckingSpace : ModelTransferState
+  data class Downloading(
+    val downloadedBytes: Long,
+    val totalBytes: Long,
+    val bytesPerSecond: Long,
+  ) : ModelTransferState
+  data class Verifying(val progressFraction: Float) : ModelTransferState
+  data class Importing(val copiedBytes: Long, val totalBytes: Long) : ModelTransferState
+  data class Paused(val downloadedBytes: Long, val totalBytes: Long) : ModelTransferState
+  data class Error(val message: String, val isHashMismatch: Boolean = false) : ModelTransferState
+}
+
+sealed interface EngineState {
+  data object Unloaded : EngineState
+  data class Loading(val backend: ComputeBackend) : EngineState
+  data class Ready(val backend: ComputeBackend, val loadDurationMs: Long) : EngineState
+  data class Generating(val backend: ComputeBackend) : EngineState
+  data class Error(
+    val backend: ComputeBackend,
+    val message: String,
+    val offerCpuSwitch: Boolean,
+  ) : EngineState
+}
+
+data class BenchmarkMetrics(
+  val engineLoadMs: Long? = null,
+  val timeToFirstTokenMs: Long? = null,
+  val totalGenerationMs: Long? = null,
+  val responseCharCount: Int = 0,
+  val actualBackend: String? = null,
+  val wasStoppedByUser: Boolean = false,
+)
+
+data class DeviceInfo(
+  val manufacturer: String,
+  val model: String,
+  val androidRelease: String,
+  val sdkInt: Int,
+  val supportedAbis: String,
+  val appVersion: String,
+)
+
+object ByteFormatter {
+  fun formatBytes(bytes: Long): String {
+    if (bytes < 0L) return "0 Б"
+    val kb = 1024.0
+    val mb = kb * 1024.0
+    val gb = mb * 1024.0
+    return when {
+      bytes >= gb -> String.format(Locale.US, "%.2f ГБ", bytes / gb)
+      bytes >= mb -> String.format(Locale.US, "%.1f МБ", bytes / mb)
+      bytes >= kb -> String.format(Locale.US, "%.0f КБ", bytes / kb)
+      else -> "$bytes Б"
+    }
+  }
+
+  fun formatSpeed(bytesPerSecond: Long): String {
+    return if (bytesPerSecond <= 0L) {
+      "—"
+    } else {
+      "${formatBytes(bytesPerSecond)}/с"
+    }
+  }
+
+  fun formatDurationMs(durationMs: Long?): String {
+    if (durationMs == null) return "—"
+    return if (durationMs < 1000L) {
+      "$durationMs мс"
+    } else {
+      String.format(Locale.US, "%.2f с", durationMs / 1000.0)
+    }
+  }
+}
+
+object BenchmarkReportFormatter {
+  fun buildReport(
+    deviceInfo: DeviceInfo,
+    modelInfo: LocalModelInfo,
+    requestedBackend: ComputeBackend,
+    metrics: BenchmarkMetrics,
+    errorText: String?,
+  ): String {
+    return buildString {
+      appendLine("Sovereign Shell S — Отчёт замера (Этап 1)")
+      appendLine("Версия приложения: ${deviceInfo.appVersion}")
+      appendLine("Устройство: ${deviceInfo.manufacturer} ${deviceInfo.model}")
+      appendLine("Android: ${deviceInfo.androidRelease} (API ${deviceInfo.sdkInt})")
+      appendLine("ABI: ${deviceInfo.supportedAbis}")
+      appendLine("Модель: ${modelInfo.fileName}")
+      appendLine("Размер файла: ${modelInfo.sizeBytes} Б (${ByteFormatter.formatBytes(modelInfo.sizeBytes)})")
+      appendLine("Статус SHA256: ${modelInfo.verificationStatus.name}")
+      if (!modelInfo.sha256.isNullOrBlank()) {
+        appendLine("SHA256: ${modelInfo.sha256}")
+      }
+      appendLine("Выбранный бэкенд: ${requestedBackend.label}")
+      appendLine("Фактический бэкенд: ${metrics.actualBackend ?: "—"}")
+      appendLine("Загрузка движка: ${metrics.engineLoadMs?.let { "$it мс" } ?: "—"}")
+      appendLine("Время до первого фрагмента: ${metrics.timeToFirstTokenMs?.let { "$it мс" } ?: "—"}")
+      appendLine("Общее время ответа: ${metrics.totalGenerationMs?.let { "$it мс" } ?: "—"}")
+      appendLine("Символов ответа: ${metrics.responseCharCount}")
+      appendLine("Прервано кнопкой «Стоп»: ${if (metrics.wasStoppedByUser) "да" else "нет"}")
+      appendLine("Ошибка: ${errorText?.takeIf { it.isNotBlank() } ?: "нет"}")
+    }.trimEnd()
+  }
+}

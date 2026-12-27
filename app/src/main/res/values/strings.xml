@@ -1,0 +1,83 @@
+<resources>
+    <string name="app_name">Sovereign Shell S</string>
+    <string name="stage_badge">Этап 1 · Замер</string>
+    <string name="status_offline">Офлайн</string>
+    <string name="status_network_download">Сеть: скачивание</string>
+    <string name="status_verifying">Проверка SHA256</string>
+    <string name="status_importing">Импорт файла</string>
+
+    <string name="section_model_title">Модель</string>
+    <string name="model_license_label">Лицензия: %1$s</string>
+    <string name="model_size_label">Размер: %1$s</string>
+    <string name="model_free_space_label">Свободно: %1$s</string>
+    <string name="model_sha_verified">SHA256 подтверждён</string>
+    <string name="model_sha_custom">Сторонний файл (SHA256 вычислен)</string>
+    <string name="model_sha_missing">Файл модели отсутствует</string>
+    <string name="model_sha_partial">Недокачано: %1$s / %2$s</string>
+    <string name="model_sha_mismatch">Ошибка SHA256</string>
+
+    <string name="btn_download_model">Скачать модель</string>
+    <string name="btn_resume_download">Докачать</string>
+    <string name="btn_pause_download">Пауза</string>
+    <string name="btn_import_model">Импортировать .litertlm из файла</string>
+    <string name="btn_delete_model">Удалить файл</string>
+    <string name="btn_delete_partial">Удалить часть</string>
+    <string name="btn_redownload">Скачать заново</string>
+    <string name="btn_load_engine">Загрузить движок</string>
+    <string name="btn_unload_engine">Выгрузить</string>
+    <string name="btn_switch_to_cpu">Переключить на CPU</string>
+    <string name="btn_copy_report">Копировать отчёт</string>
+    <string name="btn_send">Отправить</string>
+    <string name="btn_stop">Стоп</string>
+    <string name="btn_clear_output">Очистить</string>
+
+    <string name="section_backend_title">Вычислительный бэкенд</string>
+    <string name="backend_cpu">CPU</string>
+    <string name="backend_gpu">GPU</string>
+    <string name="backend_hint_unloaded">Выберите бэкенд и загрузите движок для замера.</string>
+    <string name="backend_hint_loading">Инициализация LiteRT-LM (%1$s)…</string>
+    <string name="backend_hint_ready">Готов: %1$s (%2$s)</string>
+    <string name="backend_hint_generating">Генерация на %1$s…</string>
+    <string name="backend_hint_gpu_error">GPU не запустился. Автопереключение отключено.</string>
+
+    <string name="section_metrics_title">Показатели</string>
+    <string name="metric_engine_load">Загрузка движка</string>
+    <string name="metric_ttft">Первый фрагмент</string>
+    <string name="metric_total_time">Общее время</string>
+    <string name="metric_chars">Символов ответа</string>
+    <string name="metric_backend">Фактический бэкенд</string>
+    <string name="metric_empty">—</string>
+
+    <string name="section_output_title">Ответ (поток)</string>
+    <string name="output_placeholder">Введите запрос ниже и нажмите «Отправить». Ответ появится потоком.</string>
+    <string name="output_stopped_badge">Остановлено пользователем</string>
+    <string name="output_done_badge">Готово</string>
+    <string name="output_generating_badge">Поток…</string>
+
+    <string name="prompt_placeholder">Введите запрос для замера…</string>
+    <string name="prompt_default_hint">Например: Объясни в 3 предложениях, как работает квантизация нейросетей.</string>
+
+    <string name="msg_report_copied">Отчёт скопирован в буфер обмена</string>
+    <string name="msg_model_deleted">Файл модели удалён</string>
+    <string name="msg_partial_deleted">Временный файл удалён</string>
+    <string name="msg_checking_space">Проверка свободного места…</string>
+    <string name="msg_downloading_progress">Скачивание: %1$s / %2$s (%3$s)</string>
+    <string name="msg_verifying_progress">Проверка SHA256: %1$d%%</string>
+    <string name="msg_importing_progress">Копирование файла: %1$s</string>
+    <string name="msg_download_cancelled">Скачивание приостановлено. Прогресс сохранён.</string>
+    <string name="msg_error_no_space">Недостаточно места: нужно %1$s, доступно %2$s.</string>
+    <string name="msg_error_load_model_first">Сначала скачайте или импортируйте файл .litertlm.</string>
+    <string name="msg_error_engine_not_ready">Движок не загружен. Нажмите «Загрузить движок».</string>
+    <string name="msg_error_empty_prompt">Введите текст запроса.</string>
+
+    <string name="cd_download_icon">Скачать модель</string>
+    <string name="cd_import_icon">Импортировать файл модели</string>
+    <string name="cd_delete_icon">Удалить файл модели</string>
+    <string name="cd_copy_report_icon">Копировать отчёт</string>
+    <string name="cd_send_icon">Отправить запрос</string>
+    <string name="cd_stop_icon">Остановить генерацию</string>
+    <string name="cd_clear_output_icon">Очистить ответ</string>
+    <string name="cd_status_shield">Статус Sovereign Shell S</string>
+    <string name="cd_error_icon">Ошибка</string>
+    <string name="cd_verified_icon">Подтверждено</string>
+</resources>

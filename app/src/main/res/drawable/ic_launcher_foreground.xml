@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer geometric hexagonal shield inside 66dp safe zone (21..87) -->
+    <path
+        android:fillColor="#FF2DD4BF"
+        android:pathData="M54,23 L78,34 L78,56 C78,70 67.5,80.2 54,85 C40.5,80.2 30,70 30,56 L30,34 Z" />
+    <!-- Inner dark cavity for sharp architectural depth -->
+    <path
+        android:fillColor="#FF0D171B"
+        android:pathData="M54,29 L72,37.3 L72,55.5 C72,66.4 64.2,74.6 54,78.6 C43.8,74.6 36,66.4 36,55.5 L36,37.3 Z" />
+    <!-- Bold stylized 'S' monolith glyph -->
+    <path
+        android:fillColor="#FFE6EDF3"
+        android:pathData="M63,43 L49,43 C47.3,43 46,44.3 46,46 L46,49 C46,50.7 47.3,52 49,52 L59,52 C62.3,52 65,54.7 65,58 L65,61 C65,64.3 62.3,67 59,67 L44,67 L44,61 L59,61 L59,58 L49,58 C45.7,58 43,55.3 43,52 L43,46 C43,42.7 45.7,40 49,40 L63,40 Z" />
+</vector>

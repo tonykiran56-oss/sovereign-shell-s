@@ -1,0 +1,263 @@
+package com.example.engine
+
+import android.content.Context
+import android.os.SystemClock
+import com.example.model.ComputeBackend
+import com.google.ai.edge.litertlm.Backend
+import com.google.ai.edge.litertlm.Contents
+import com.google.ai.edge.litertlm.Conversation
+import com.google.ai.edge.litertlm.ConversationConfig
+import com.google.ai.edge.litertlm.Engine
+import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.SamplerConfig
+import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+class LiteRtEngine(
+  private val context: Context,
+) : LlmEngine {
+
+  private val lifecycleMutex = Mutex()
+
+  @Volatile
+  private var engine: Engine? = null
+
+  @Volatile
+  private var conversation: Conversation? = null
+
+  @Volatile
+  private var loadedBackend: ComputeBackend? = null
+
+  private val initializedFlag = AtomicBoolean(false)
+  private val generatingFlag = AtomicBoolean(false)
+  private val engineClosedFlag = AtomicBoolean(false)
+  private val conversationClosedFlag = AtomicBoolean(false)
+  private val conversationNeedsReset = AtomicBoolean(false)
+  private val cancelRequested = AtomicBoolean(false)
+
+  @Volatile
+  private var activeGenerationDone: CompletableDeferred<Unit>? = null
+
+  override val isInitialized: Boolean
+    get() = initializedFlag.get() && engine != null && !engineClosedFlag.get()
+
+  override val activeBackend: ComputeBackend?
+    get() = if (isInitialized) loadedBackend else null
+
+  override val isGenerating: Boolean
+    get() = generatingFlag.get()
+
+  override suspend fun load(modelPath: String, backend: ComputeBackend): Long =
+    withContext(Dispatchers.IO) {
+      lifecycleMutex.withLock {
+        val modelFile = File(modelPath)
+        if (!modelFile.exists() || !modelFile.isFile || modelFile.length() <= 0L) {
+          throw EngineLoadException(
+            backend = backend,
+            message = "Файл модели не найден или пуст: $modelPath",
+          )
+        }
+
+        // Release any previous instance strictly after active generation finishes.
+        closeInternalLocked()
+
+        val nativeBackend = when (backend) {
+          ComputeBackend.CPU -> Backend.CPU()
+          ComputeBackend.GPU -> Backend.GPU()
+        }
+
+        val config = EngineConfig(
+          modelPath = modelPath,
+          backend = nativeBackend,
+          cacheDir = context.cacheDir.path,
+        )
+
+        val candidateEngine = Engine(config)
+        val startMs = SystemClock.elapsedRealtime()
+        try {
+          candidateEngine.initialize()
+        } catch (t: Throwable) {
+          // Per contract: do NOT call close() if initialize() threw an exception.
+          engine = null
+          conversation = null
+          loadedBackend = null
+          initializedFlag.set(false)
+          engineClosedFlag.set(true)
+          conversationClosedFlag.set(true)
+
+          val detail = t.message?.takeIf { it.isNotBlank() } ?: t::class.java.simpleName
+          throw EngineLoadException(
+            backend = backend,
+            message = "Ошибка инициализации ${backend.label}: $detail",
+            cause = t,
+          )
+        }
+
+        val elapsedMs = SystemClock.elapsedRealtime() - startMs
+
+        engine = candidateEngine
+        loadedBackend = backend
+        initializedFlag.set(true)
+        engineClosedFlag.set(false)
+        conversationClosedFlag.set(true)
+        conversationNeedsReset.set(true)
+        cancelRequested.set(false)
+
+        return@withLock elapsedMs
+      }
+    }
+
+  override fun generate(prompt: String): Flow<String> = flow {
+    val activeEngine = lifecycleMutex.withLock {
+      val current = engine
+      if (!initializedFlag.get() || current == null || engineClosedFlag.get()) {
+        throw IllegalStateException("Движок не загружен.")
+      }
+      if (generatingFlag.get()) {
+        throw IllegalStateException("Генерация уже выполняется.")
+      }
+      current
+    }
+
+    val doneSignal = CompletableDeferred<Unit>()
+    activeGenerationDone = doneSignal
+    generatingFlag.set(true)
+    cancelRequested.set(false)
+
+    try {
+      val activeConversation = ensureConversation(activeEngine)
+      activeConversation.sendMessageAsync(prompt).collect { message ->
+        if (cancelRequested.get()) {
+          throw CancellationException("Генерация остановлена пользователем.")
+        }
+        val chunk = message.toString()
+        if (chunk.isNotEmpty()) {
+          emit(chunk)
+        }
+      }
+    } catch (ce: CancellationException) {
+      conversationNeedsReset.set(true)
+      try {
+        conversation?.cancelProcess()
+      } catch (_: Throwable) {
+        // Ignore cancellation race during teardown.
+      }
+      throw ce
+    } catch (t: Throwable) {
+      if (cancelRequested.get()) {
+        conversationNeedsReset.set(true)
+        throw CancellationException("Генерация остановлена пользователем.", t)
+      }
+      throw t
+    } finally {
+      generatingFlag.set(false)
+      activeGenerationDone = null
+      doneSignal.complete(Unit)
+    }
+  }.flowOn(Dispatchers.IO)
+
+  override fun cancel() {
+    cancelRequested.set(true)
+    conversationNeedsReset.set(true)
+    val currentConversation = conversation
+    if (currentConversation != null && !conversationClosedFlag.get()) {
+      try {
+        currentConversation.cancelProcess()
+      } catch (_: Throwable) {
+        // Native side may have already completed before cancel arrived.
+      }
+    }
+  }
+
+  override suspend fun close() = withContext(Dispatchers.IO) {
+    lifecycleMutex.withLock {
+      closeInternalLocked()
+    }
+  }
+
+  private suspend fun ensureConversation(activeEngine: Engine): Conversation =
+    lifecycleMutex.withLock {
+      val existing = conversation
+      if (existing != null && !conversationClosedFlag.get() && !conversationNeedsReset.get()) {
+        return@withLock existing
+      }
+
+      closeConversationLocked()
+
+      val newConversation = activeEngine.createConversation(
+        ConversationConfig(
+          systemInstruction = Contents.of(SYSTEM_INSTRUCTION),
+          samplerConfig = SamplerConfig(
+            topK = DEFAULT_TOP_K,
+            topP = DEFAULT_TOP_P,
+            temperature = DEFAULT_TEMPERATURE,
+          ),
+        ),
+      )
+
+      conversation = newConversation
+      conversationClosedFlag.set(false)
+      conversationNeedsReset.set(false)
+      newConversation
+    }
+
+  private suspend fun closeInternalLocked() {
+    // Wait for any active generation stream to terminate before closing native handles.
+    if (generatingFlag.get()) {
+      cancel()
+      activeGenerationDone?.await()
+    }
+
+    // Close conversation FIRST, then engine — each strictly once.
+    closeConversationLocked()
+    closeEngineLocked()
+
+    loadedBackend = null
+    initializedFlag.set(false)
+    cancelRequested.set(false)
+  }
+
+  private fun closeConversationLocked() {
+    val current = conversation
+    conversation = null
+    if (current != null && conversationClosedFlag.compareAndSet(false, true)) {
+      try {
+        current.close()
+      } catch (_: Throwable) {
+        // Best-effort native cleanup.
+      }
+    } else {
+      conversationClosedFlag.set(true)
+    }
+  }
+
+  private fun closeEngineLocked() {
+    val current = engine
+    engine = null
+    if (current != null && engineClosedFlag.compareAndSet(false, true)) {
+      try {
+        current.close()
+      } catch (_: Throwable) {
+        // Best-effort native cleanup.
+      }
+    } else {
+      engineClosedFlag.set(true)
+    }
+  }
+
+  companion object {
+    const val SYSTEM_INSTRUCTION = "Отвечай кратко, на языке пользователя."
+    const val DEFAULT_TOP_K = 40
+    const val DEFAULT_TOP_P = 0.95
+    const val DEFAULT_TEMPERATURE = 0.7
+  }
+}
