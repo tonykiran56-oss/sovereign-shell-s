@@ -90,6 +90,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.actions.VoiceCommandInterceptor
 import com.example.audio.VoskAudioRecorder
+import com.example.model.ChatTarget
 import com.example.model.ModelTransferState
 import com.example.model.SttEngine
 import com.example.ui.components.BackendSectionCard
@@ -97,6 +98,7 @@ import com.example.ui.components.ChatModeSectionCard
 import com.example.ui.components.MetricsSectionCard
 import com.example.ui.components.ModelSectionCard
 import com.example.ui.components.ModelsFolderCard
+import com.example.ui.components.PcAgentSectionCard
 import com.example.ui.components.SttSectionCard
 import com.example.ui.components.TtsSectionCard
 import com.example.ui.theme.SovereignTheme
@@ -317,7 +319,7 @@ fun BenchmarkScreen(
         isSpeaking = uiState.ttsState.isSpeaking,
         isListening = uiState.sttState.isListening,
         isOnlineVoiceMode = uiState.ttsState.isOnlineVoiceMode,
-        canSend = !uiState.isGenerating && (uiState.isEngineLoaded || isQuickCommand),
+        canSend = !uiState.isGenerating && (uiState.chatTarget == ChatTarget.PC || uiState.isEngineLoaded || isQuickCommand),
         injectRagContext = uiState.injectRagContext,
         lastRagChunkCount = uiState.lastRagChunkCount,
         applyNavBarsPadding = respectSafeDrawingInsets,
@@ -364,6 +366,19 @@ fun BenchmarkScreen(
         ScreenHeader(
           transferState = uiState.transferState,
           isNetworkActive = isNetworkActive,
+          isPcTarget = uiState.chatTarget == ChatTarget.PC,
+        )
+
+        PcAgentSectionCard(
+          chatTarget = uiState.chatTarget,
+          pcState = uiState.pcState,
+          isGenerating = uiState.isGenerating,
+          onSelectTarget = viewModel::selectChatTarget,
+          onHostChange = viewModel::updatePcHost,
+          onTokenDraftChange = viewModel::updatePcTokenDraft,
+          onSaveToken = viewModel::savePcToken,
+          onClearToken = viewModel::clearPcToken,
+          onTestConnection = viewModel::testPcConnection,
         )
 
         ChatModeSectionCard(
@@ -476,6 +491,7 @@ fun BenchmarkScreen(
           isGenerating = uiState.isGenerating,
           wasStopped = uiState.metrics.wasStoppedByUser,
           isQuickAction = uiState.lastResponseFromQuickAction,
+          sourceBadge = uiState.lastResponseBadge,
           onClearOutput = viewModel::clearOutput,
         )
 
@@ -508,10 +524,12 @@ fun BenchmarkScreen(
 private fun ScreenHeader(
   transferState: ModelTransferState,
   isNetworkActive: Boolean,
+  isPcTarget: Boolean,
 ) {
   val semantic = SovereignTheme.semanticColors
+  val isLanActive = isNetworkActive || isPcTarget
   val pillColor by animateColorAsState(
-    targetValue = if (isNetworkActive) {
+    targetValue = if (isLanActive) {
       semantic.warningContainer
     } else {
       MaterialTheme.colorScheme.primaryContainer
@@ -519,7 +537,7 @@ private fun ScreenHeader(
     label = "status_pill_bg",
   )
   val pillContentColor by animateColorAsState(
-    targetValue = if (isNetworkActive) {
+    targetValue = if (isLanActive) {
       semantic.warning
     } else {
       MaterialTheme.colorScheme.primary
@@ -580,7 +598,7 @@ private fun ScreenHeader(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
       ) {
-        if (!isNetworkActive && transferState !is ModelTransferState.Verifying) {
+        if (!isLanActive && transferState !is ModelTransferState.Verifying) {
           Icon(
             imageVector = Icons.Rounded.WifiOff,
             contentDescription = null,
@@ -589,10 +607,11 @@ private fun ScreenHeader(
           )
         }
         Text(
-          text = when (transferState) {
-            is ModelTransferState.Downloading -> stringResource(R.string.status_network_download)
-            is ModelTransferState.Verifying -> stringResource(R.string.status_verifying)
-            is ModelTransferState.Importing -> stringResource(R.string.status_importing)
+          text = when {
+            transferState is ModelTransferState.Downloading -> stringResource(R.string.status_network_download)
+            transferState is ModelTransferState.Verifying -> stringResource(R.string.status_verifying)
+            transferState is ModelTransferState.Importing -> stringResource(R.string.status_importing)
+            isPcTarget -> stringResource(R.string.status_pc_mode)
             else -> stringResource(R.string.status_offline)
           },
           style = MaterialTheme.typography.labelSmall,
@@ -610,6 +629,7 @@ private fun OutputConsoleCard(
   isGenerating: Boolean,
   wasStopped: Boolean,
   isQuickAction: Boolean,
+  sourceBadge: String?,
   onClearOutput: () -> Unit,
 ) {
   val semantic = SovereignTheme.semanticColors
@@ -642,7 +662,7 @@ private fun OutputConsoleCard(
           )
           when {
             isGenerating -> OutputBadge(
-              text = stringResource(R.string.output_generating_badge),
+              text = sourceBadge ?: stringResource(R.string.output_generating_badge),
               color = MaterialTheme.colorScheme.primary,
               container = MaterialTheme.colorScheme.primaryContainer,
               showDot = true,
@@ -656,6 +676,11 @@ private fun OutputConsoleCard(
               text = stringResource(R.string.output_stopped_badge),
               color = semantic.warning,
               container = semantic.warningContainer,
+            )
+            !sourceBadge.isNullOrBlank() && responseText.isNotEmpty() -> OutputBadge(
+              text = sourceBadge,
+              color = MaterialTheme.colorScheme.secondary,
+              container = MaterialTheme.colorScheme.secondaryContainer,
             )
             responseText.isNotEmpty() -> OutputBadge(
               text = stringResource(R.string.output_done_badge),

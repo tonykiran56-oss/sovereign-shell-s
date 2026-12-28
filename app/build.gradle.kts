@@ -130,7 +130,7 @@ dependencies {
   // implementation(libs.firebase.appcheck.debug)
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
-  // implementation(libs.okhttp)
+  implementation(libs.okhttp)
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   // "ksp"(libs.androidx.room.compiler)

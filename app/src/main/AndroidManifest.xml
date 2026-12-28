@@ -29,7 +29,8 @@
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
-        android:theme="@style/Theme.SovereignShellS">
+        android:theme="@style/Theme.SovereignShellS"
+        android:usesCleartextTraffic="true">
 
         <uses-native-library
             android:name="libvndksupport.so"

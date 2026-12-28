@@ -30,10 +30,12 @@ import com.example.data.TransferEvent
 import com.example.engine.EngineLoadException
 import com.example.engine.LiteRtEngine
 import com.example.engine.LlmEngine
+import com.example.engine.ThinkTagFilter
 import com.example.model.BackendPolicy
 import com.example.model.BenchmarkMetrics
 import com.example.model.BenchmarkReportFormatter
 import com.example.model.ChatMode
+import com.example.model.ChatTarget
 import com.example.model.ComputeBackend
 import com.example.model.DeviceInfo
 import com.example.model.DownloadProgressState
@@ -45,8 +47,12 @@ import com.example.model.ModelSpec
 import com.example.model.ModelTransferState
 import com.example.model.ModelsFolderState
 import com.example.model.ModelVerificationStatus
+import com.example.model.PcAgentUiState
 import com.example.model.SttEngine
 import com.example.nativebridge.VoskSttEngine
+import com.example.network.LlmNetworkClient
+import com.example.network.PcAddressValidator
+import com.example.security.SecureTokenStore
 import com.example.storage.VoskModelManager
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -81,14 +87,17 @@ data class BenchmarkUiState(
   val ttsState: TtsUiState = TtsUiState(),
   val showOnlineTtsConsentDialog: Boolean = false,
   val sttState: SttUiState = SttUiState(),
+  val chatTarget: ChatTarget = ChatTarget.PHONE,
+  val pcState: PcAgentUiState = PcAgentUiState(),
   val isFlashlightOn: Boolean = false,
   val lastResponseFromQuickAction: Boolean = false,
+  val lastResponseBadge: String? = null,
   val metrics: BenchmarkMetrics = BenchmarkMetrics(),
   val lastErrorText: String? = null,
   val transientMessage: String? = null,
 ) {
   val isGenerating: Boolean
-    get() = engineState is EngineState.Generating
+    get() = engineState is EngineState.Generating || pcState.isStreaming
 
   val isTransferring: Boolean
     get() = transferState is ModelTransferState.CheckingSpace ||
@@ -111,6 +120,8 @@ class BenchmarkViewModel(
   private val modePrefs = application.applicationContext.getSharedPreferences(MODE_PREFS_NAME, Context.MODE_PRIVATE)
   private val memoryDb = MemoryDatabaseHelper(application.applicationContext)
   private val llmEngine: LlmEngine = LiteRtEngine(application.applicationContext)
+  private val pcClient = LlmNetworkClient()
+  private val tokenStore = SecureTokenStore(application.applicationContext)
   private val ttsManager = StreamingTtsManager(application.applicationContext, viewModelScope)
   private val voiceSession = VoiceSessionController()
   private val sttPrefs = application.applicationContext.getSharedPreferences(STT_PREFS_NAME, Context.MODE_PRIVATE)
@@ -125,6 +136,10 @@ class BenchmarkViewModel(
   )
 
   private val initialMode = readInitialActiveMode()
+  private val initialChatTarget = readInitialChatTarget()
+  private val initialPcHost = modePrefs.getString(KEY_PC_HOST, PcAgentUiState.DEFAULT_HOST)
+    ?.ifBlank { PcAgentUiState.DEFAULT_HOST }
+    ?: PcAgentUiState.DEFAULT_HOST
   private val initialAssignments = readInitialModeAssignments()
   private val initialSpec = resolveModelSpec(initialMode, initialAssignments)
   private val initialLocalModels = inspectAllModels()
@@ -161,6 +176,11 @@ class BenchmarkViewModel(
       ),
       ttsState = ttsManager.state.value,
       sttState = readInitialSttState(application),
+      chatTarget = initialChatTarget,
+      pcState = PcAgentUiState(
+        host = initialPcHost,
+        hasSavedToken = tokenStore.hasStoredToken(),
+      ),
       transientMessage = initialBackendResolution.second,
     ),
   )
@@ -170,6 +190,7 @@ class BenchmarkViewModel(
   private var engineLoadJob: Job? = null
   private var generationJob: Job? = null
   private var voskDownloadJob: Job? = null
+  private var pcCheckJob: Job? = null
   private var lastForwardedTtsErrorId: Long = 0L
 
   init {
@@ -269,6 +290,151 @@ class BenchmarkViewModel(
   private fun readInitialActiveMode(): ChatMode {
     val saved = modePrefs.getString(KEY_ACTIVE_MODE, ChatMode.CHAT.name)
     return runCatching { ChatMode.valueOf(saved.orEmpty()) }.getOrDefault(ChatMode.CHAT)
+  }
+
+  private fun readInitialChatTarget(): ChatTarget {
+    val saved = modePrefs.getString(KEY_CHAT_TARGET, ChatTarget.PHONE.name)
+    return runCatching { ChatTarget.valueOf(saved.orEmpty()) }.getOrDefault(ChatTarget.PHONE)
+  }
+
+  fun selectChatTarget(target: ChatTarget) {
+    if (_uiState.value.isGenerating) {
+      _uiState.update { it.copy(transientMessage = "Сначала остановите генерацию.") }
+      return
+    }
+    modePrefs.edit().putString(KEY_CHAT_TARGET, target.name).apply()
+    _uiState.update { state ->
+      state.copy(
+        chatTarget = target,
+        pcState = state.pcState.copy(errorMessage = null),
+      )
+    }
+  }
+
+  fun updatePcHost(host: String) {
+    modePrefs.edit().putString(KEY_PC_HOST, host).apply()
+    _uiState.update { state ->
+      state.copy(
+        pcState = state.pcState.copy(
+          host = host,
+          isReachable = false,
+          connectionStatus = null,
+          errorMessage = null,
+        ),
+      )
+    }
+  }
+
+  fun updatePcTokenDraft(draft: String) {
+    _uiState.update { state ->
+      state.copy(pcState = state.pcState.copy(tokenDraft = draft))
+    }
+  }
+
+  fun savePcToken() {
+    val draft = _uiState.value.pcState.tokenDraft.trim()
+    if (draft.isEmpty()) return
+    val saved = tokenStore.saveToken(draft)
+    _uiState.update { state ->
+      if (saved) {
+        state.copy(
+          pcState = state.pcState.copy(
+            tokenDraft = "",
+            hasSavedToken = true,
+            errorMessage = null,
+          ),
+          transientMessage = "Токен сохранён в Android Keystore.",
+        )
+      } else {
+        state.copy(
+          pcState = state.pcState.copy(
+            errorMessage = "Не удалось зашифровать токен через Android Keystore. Открытый текст не сохранён.",
+          ),
+          transientMessage = "Android Keystore недоступен — токен не сохранён.",
+        )
+      }
+    }
+  }
+
+  fun clearPcToken() {
+    tokenStore.clearToken()
+    _uiState.update { state ->
+      state.copy(
+        pcState = state.pcState.copy(
+          tokenDraft = "",
+          hasSavedToken = false,
+        ),
+        transientMessage = "Токен удалён из Android Keystore.",
+      )
+    }
+  }
+
+  fun testPcConnection() {
+    val host = _uiState.value.pcState.host
+    val validation = PcAddressValidator.validateBaseUrl(host)
+    if (validation.isFailure) {
+      val reason = validation.exceptionOrNull()?.message ?: "Недопустимый адрес PC Agent."
+      _uiState.update { state ->
+        state.copy(
+          pcState = state.pcState.copy(
+            isChecking = false,
+            isReachable = false,
+            connectionStatus = null,
+            errorMessage = reason,
+          ),
+          transientMessage = reason,
+        )
+      }
+      return
+    }
+    pcCheckJob?.cancel()
+    val effectiveToken = resolveActivePcToken()
+    _uiState.update { state ->
+      state.copy(
+        pcState = state.pcState.copy(
+          isChecking = true,
+          connectionStatus = null,
+          errorMessage = null,
+        ),
+      )
+    }
+    pcCheckJob = viewModelScope.launch {
+      val result = pcClient.testPcConnection(host, effectiveToken)
+      result.fold(
+        onSuccess = { statusText ->
+          _uiState.update { state ->
+            state.copy(
+              pcState = state.pcState.copy(
+                isChecking = false,
+                isReachable = true,
+                connectionStatus = statusText,
+                errorMessage = null,
+              ),
+              transientMessage = "PC Agent: $statusText",
+            )
+          }
+        },
+        onFailure = { err ->
+          val msg = err.message?.takeIf { it.isNotBlank() } ?: err::class.java.simpleName
+          _uiState.update { state ->
+            state.copy(
+              pcState = state.pcState.copy(
+                isChecking = false,
+                isReachable = false,
+                connectionStatus = null,
+                errorMessage = "Нет связи с PC Agent: $msg",
+              ),
+              transientMessage = "Нет связи с PC Agent: $msg",
+            )
+          }
+        },
+      )
+    }
+  }
+
+  private fun resolveActivePcToken(): String {
+    val draft = _uiState.value.pcState.tokenDraft.trim()
+    return if (draft.isNotEmpty()) draft else tokenStore.loadToken()
   }
 
   private fun readInitialModeAssignments(): Map<ChatMode, String> {
@@ -1477,18 +1643,22 @@ class BenchmarkViewModel(
       _uiState.update { it.copy(transientMessage = "Введите текст запроса.") }
       return
     }
-    // Zero-Trust instant whitelist commands bypass the LLM entirely and work with no model loaded.
+    // Zero-Trust instant whitelist commands bypass both phone LLM and PC Agent.
     if (tryHandleQuickCommand(userPrompt)) {
+      return
+    }
+    if (_uiState.value.isGenerating) {
+      return
+    }
+    if (_uiState.value.chatTarget == ChatTarget.PC) {
+      sendPromptToPc(userPrompt)
       return
     }
     if (!llmEngine.isInitialized) {
       _uiState.update { it.copy(transientMessage = "Движок не загружен. Нажмите «Загрузить движок».") }
       return
     }
-    if (_uiState.value.isGenerating) {
-      return
-    }
-    _uiState.update { it.copy(lastResponseFromQuickAction = false) }
+    _uiState.update { it.copy(lastResponseFromQuickAction = false, lastResponseBadge = null) }
 
     val activeMode = _uiState.value.activeMode
     val activeSpec = _uiState.value.modelSpec
@@ -1636,9 +1806,199 @@ class BenchmarkViewModel(
     }
   }
 
+  private fun sendPromptToPc(userPrompt: String) {
+    val host = _uiState.value.pcState.host
+    val validation = PcAddressValidator.validateBaseUrl(host)
+    if (validation.isFailure) {
+      val reason = validation.exceptionOrNull()?.message ?: "Недопустимый адрес PC Agent."
+      _uiState.update { state ->
+        state.copy(
+          pcState = state.pcState.copy(isReachable = false, errorMessage = reason),
+          lastErrorText = reason,
+          transientMessage = reason,
+        )
+      }
+      return
+    }
+
+    val activeMode = _uiState.value.activeMode
+    val useRag = _uiState.value.injectRagContext
+    val authToken = resolveActivePcToken()
+    _uiState.update {
+      it.copy(
+        lastResponseFromQuickAction = false,
+        lastResponseBadge = "PC AGENT",
+        pcState = it.pcState.copy(errorMessage = null),
+      )
+    }
+
+    generationJob = viewModelScope.launch {
+      val (fullPrompt, ragCount) = if (useRag) {
+        withContext(Dispatchers.IO) {
+          memoryDb.seedDefaultHelpIfEmpty()
+          val hits = memoryDb.searchRagContext(
+            query = userPrompt,
+            maxUserFacts = 3,
+            maxReadmeChunks = 2,
+          )
+          if (hits.isEmpty()) {
+            userPrompt to 0
+          } else {
+            val assembled = buildString {
+              appendLine("Контекст из локальной памяти (только проверенные записи):")
+              hits.forEach { entry ->
+                appendLine("- [${entry.title}] ${entry.content.trim()}")
+              }
+              appendLine()
+              append(userPrompt)
+            }
+            assembled to hits.size
+          }
+        }
+      } else {
+        userPrompt to 0
+      }
+
+      val promptLength = fullPrompt.length
+      val startMs = SystemClock.elapsedRealtime()
+      var firstTokenMs: Long? = null
+      val accumulated = StringBuilder()
+      val thinkFilter = ThinkTagFilter()
+      val sentenceBuffer = StreamSentenceBuffer()
+      var stoppedByUser = false
+      var failedWithError = false
+      var resolvedBadge = "PC AGENT"
+
+      val ttsSnapshot = ttsManager.state.value
+      val ttsActive = ttsSnapshot.enabled && ttsSnapshot.isRussianReady
+      if (ttsSnapshot.enabled && ttsSnapshot.hasVoiceIssue) {
+        val warning = ttsSnapshot.statusMessage
+          ?: getApplication<Application>().getString(R.string.tts_status_ru_missing)
+        _uiState.update { it.copy(transientMessage = warning) }
+      }
+      if (ttsActive) {
+        ttsManager.startQueue(requestStartMs = startMs)
+      }
+
+      _uiState.update { state ->
+        state.copy(
+          pcState = state.pcState.copy(isStreaming = true, errorMessage = null),
+          responseText = "",
+          lastRagChunkCount = ragCount,
+          lastErrorText = null,
+          metrics = BenchmarkMetrics(
+            chatModeLabel = activeMode.label,
+            modelDisplayName = "PC Agent",
+            thinkingEnabled = null,
+            thinkingTokenBudget = null,
+            maxOutputToken = null,
+            engineLoadMs = null,
+            timeToFirstTokenMs = null,
+            totalGenerationMs = null,
+            promptCharCount = promptLength,
+            responseCharCount = 0,
+            actualBackend = "PC Agent",
+            wasStoppedByUser = false,
+            ttsVoiceName = ttsSnapshot.selectedVoiceName,
+            ttsRequiresNetwork = ttsSnapshot.selectedVoiceRequiresNetwork,
+            ttsTimeToFirstAudioMs = null,
+          ),
+        )
+      }
+
+      try {
+        // Zero-trust rule: PC responses are only filtered for display and TTS.
+        // They are NEVER passed to VoiceCommandInterceptor or QuickActionsHelper.
+        val extraArgs = org.json.JSONObject().apply {
+          put("mode", activeMode.name.lowercase())
+        }
+        pcClient.sendPcCommandStream(
+          pcHost = host,
+          command = fullPrompt,
+          authToken = authToken,
+          extraArgs = extraArgs,
+        ).collect { chunk ->
+          resolvedBadge = chunk.badge
+          val visible = thinkFilter.process(chunk.text)
+          if (visible.isEmpty()) return@collect
+          val now = SystemClock.elapsedRealtime()
+          if (firstTokenMs == null) {
+            firstTokenMs = now - startMs
+          }
+          accumulated.append(visible)
+          if (ttsActive) {
+            sentenceBuffer.append(visible).forEach { sentence ->
+              ttsManager.enqueueSentence(sentence)
+            }
+          }
+          _uiState.update { state ->
+            state.copy(
+              responseText = accumulated.toString(),
+              lastResponseBadge = resolvedBadge,
+              pcState = state.pcState.copy(isReachable = true, lastResponseBadge = resolvedBadge),
+              metrics = state.metrics.copy(
+                timeToFirstTokenMs = firstTokenMs,
+                totalGenerationMs = now - startMs,
+                promptCharCount = promptLength,
+                responseCharCount = accumulated.length,
+              ),
+            )
+          }
+        }
+        val tail = thinkFilter.flush()
+        if (tail.isNotEmpty()) {
+          val now = SystemClock.elapsedRealtime()
+          if (firstTokenMs == null) firstTokenMs = now - startMs
+          accumulated.append(tail)
+          if (ttsActive) {
+            sentenceBuffer.append(tail).forEach { sentence ->
+              ttsManager.enqueueSentence(sentence)
+            }
+          }
+        }
+        if (ttsActive && !stoppedByUser && !failedWithError) {
+          sentenceBuffer.flush()?.let { ttsManager.enqueueSentence(it) }
+          ttsManager.finishQueue()
+        }
+      } catch (_: CancellationException) {
+        stoppedByUser = true
+        if (ttsActive) ttsManager.cancelQueue()
+      } catch (t: Throwable) {
+        failedWithError = true
+        if (ttsActive) ttsManager.cancelQueue()
+        val msg = t.message?.takeIf { it.isNotBlank() } ?: t::class.java.simpleName
+        _uiState.update { state ->
+          state.copy(
+            pcState = state.pcState.copy(errorMessage = msg, isReachable = false),
+            lastErrorText = msg,
+            transientMessage = msg,
+          )
+        }
+      } finally {
+        val totalMs = SystemClock.elapsedRealtime() - startMs
+        _uiState.update { state ->
+          state.copy(
+            responseText = accumulated.toString(),
+            lastResponseBadge = resolvedBadge,
+            pcState = state.pcState.copy(isStreaming = false),
+            metrics = state.metrics.copy(
+              timeToFirstTokenMs = firstTokenMs,
+              totalGenerationMs = totalMs,
+              promptCharCount = promptLength,
+              responseCharCount = accumulated.length,
+              actualBackend = "PC Agent",
+              wasStoppedByUser = stoppedByUser,
+            ),
+          )
+        }
+      }
+    }
+  }
+
   fun stopGeneration() {
     voiceSession.cancelSession()
     llmEngine.cancel()
+    pcClient.cancelActiveStream()
     generationJob?.cancel()
     ttsManager.cancelQueue()
     if (_uiState.value.sttState.isListening) {
@@ -1679,6 +2039,7 @@ class BenchmarkViewModel(
 
   private suspend fun stopGenerationAndWait() {
     ttsManager.cancelQueue()
+    pcClient.cancelActiveStream()
     val job = generationJob
     if (job?.isActive == true) {
       llmEngine.cancel()
@@ -1692,7 +2053,9 @@ class BenchmarkViewModel(
     transferJob?.cancel()
     engineLoadJob?.cancel()
     voskDownloadJob?.cancel()
+    pcCheckJob?.cancel()
     llmEngine.cancel()
+    pcClient.cancelActiveStream()
     generationJob?.cancel()
     ttsManager.shutdown()
     VoskSttEngine.unload()
@@ -1708,6 +2071,8 @@ class BenchmarkViewModel(
   companion object {
     private const val MODE_PREFS_NAME = "sovereign_shell_s_mode_prefs"
     private const val KEY_ACTIVE_MODE = "active_chat_mode"
+    private const val KEY_CHAT_TARGET = "chat_target"
+    private const val KEY_PC_HOST = "pc_host"
     private const val KEY_SELECTED_BACKEND = "selected_backend"
     private const val KEY_MODELS_FOLDER_URI = "models_folder_uri"
     private const val STT_PREFS_NAME = "sovereign_shell_s_stt_prefs"

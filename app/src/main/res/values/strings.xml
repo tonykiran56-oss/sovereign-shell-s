@@ -166,4 +166,24 @@
     <string name="cd_status_shield">Статус Sovereign Shell S</string>
     <string name="cd_error_icon">Ошибка</string>
     <string name="cd_verified_icon">Подтверждено</string>
+
+    <string name="section_target_title">Где выполнять запрос</string>
+    <string name="pc_agent_badge">PC Agent</string>
+    <string name="pc_agent_http_policy_hint">HTTP разрешён только для локальной сети (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, localhost, ::1, fc00::/7, fe80::/10) и Tailscale (100.64.0.0/10). Для остальных адресов нужен HTTPS.</string>
+    <string name="pc_host_label">Адрес PC Agent</string>
+    <string name="pc_host_placeholder">192.168.1.100:8765 или 100.x.y.z:8765</string>
+    <string name="pc_token_label">Bearer-токен</string>
+    <string name="pc_token_saved_placeholder">Токен сохранён (введите новый для замены)</string>
+    <string name="pc_token_empty_placeholder">Опционально, если настроен на ПК</string>
+    <string name="pc_token_keystore_saved">Хранится зашифрованным в Android Keystore (AES-256-GCM).</string>
+    <string name="pc_token_keystore_missing">Токен не задан. Хранится только в Android Keystore.</string>
+    <string name="btn_save_token">Сохранить токен</string>
+    <string name="btn_clear_token">Удалить</string>
+    <string name="btn_pc_test_connection">Проверить связь</string>
+    <string name="pc_agent_zero_trust_note">Ответы с ПК только отображаются и озвучиваются — они никогда не запускают действия на телефоне.</string>
+    <string name="cd_pc_token_icon">Bearer-токен PC Agent</string>
+    <string name="cd_save_pc_token">Сохранить Bearer-токен в Keystore</string>
+    <string name="cd_clear_pc_token">Удалить сохранённый Bearer-токен</string>
+    <string name="cd_test_pc_connection">Проверить связь с PC Agent</string>
+    <string name="status_pc_mode">Режим ПК</string>
 </resources>
