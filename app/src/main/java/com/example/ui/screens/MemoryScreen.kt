@@ -145,7 +145,7 @@ fun MemoryScreen(
                         val meta = buildString {
                             append(if (uiState.fts5Ready) "FTS5 + BM25 активен" else "Fallback-поиск")
                             append(" • RAG: ${uiState.ragChunkCount}")
-                            append(" • ПК-синхр. позже")
+                            append(" • ПК: вручную")
                         }
                         Text(
                             text = meta,
@@ -156,62 +156,69 @@ fun MemoryScreen(
                         )
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OutlinedButton(
-                            onClick = onReindexHelp,
-                            border = BorderStroke(1.dp, CyanElectric.copy(alpha = 0.5f)),
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                            modifier = Modifier
-                                .height(48.dp)
-                                .testTag("reindex_help_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.MenuBook,
-                                contentDescription = "Обновить справку S",
-                                tint = CyanElectric,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = "Справка",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = CyanElectric,
-                                maxLines = 1
-                            )
-                        }
-
-                        Button(
-                            onClick = onSyncMemory,
-                            enabled = false,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = CyanTealDark,
-                                contentColor = CyanElectric,
-                                disabledContainerColor = ObsidianBg,
-                                disabledContentColor = TextMuted
-                            ),
-                            border = BorderStroke(1.dp, ObsidianCardBorder),
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                            modifier = Modifier
-                                .height(48.dp)
-                                .testTag("sync_memory_button")
-                        ) {
-                            if (uiState.isSyncingMemory) {
-                                CircularProgressIndicator(
-                                    color = CyanElectric,
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Default.Sync,
-                                    contentDescription = "Синхронизация с ПК не подключена",
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        }
+                    OutlinedButton(
+                        onClick = onReindexHelp,
+                        border = BorderStroke(1.dp, CyanElectric.copy(alpha = 0.5f)),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("reindex_help_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MenuBook,
+                            contentDescription = "Обновить справку S",
+                            tint = CyanElectric,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Справка",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = CyanElectric,
+                            maxLines = 1
+                        )
                     }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Button(
+                    onClick = onSyncMemory,
+                    enabled = !uiState.isSyncingMemory,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = CyanTealDark,
+                        contentColor = CyanElectric,
+                        disabledContainerColor = ObsidianBg,
+                        disabledContentColor = TextMuted
+                    ),
+                    border = BorderStroke(1.dp, CyanElectric.copy(alpha = 0.55f)),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("sync_memory_button")
+                ) {
+                    if (uiState.isSyncingMemory) {
+                        CircularProgressIndicator(
+                            color = CyanElectric,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.Sync,
+                            contentDescription = "Синхронизировать память с ПК",
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (uiState.isSyncingMemory) "Синхронизация…" else "Синхронизировать",
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1
+                    )
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
@@ -252,6 +259,16 @@ fun MemoryScreen(
                     }
                 }
 
+                uiState.lastSyncSummary?.let { summary ->
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Итог: получено ${summary.received} • отправлено ${summary.sent} • конфликтов ${summary.conflicts}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = EmeraldOk,
+                        modifier = Modifier.testTag("memory_sync_summary")
+                    )
+                }
+
                 uiState.memorySyncStatus?.let { status ->
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
@@ -261,7 +278,8 @@ fun MemoryScreen(
                             status.startsWith("Ошибка") -> CoralError
                             uiState.pendingMemoryConflicts.isNotEmpty() -> GoldAmber
                             else -> EmeraldOk
-                        }
+                        },
+                        modifier = Modifier.testTag("memory_sync_status")
                     )
                 }
             }
@@ -596,16 +614,22 @@ private fun MemoryConflictDialog(
                 OutlinedButton(
                     onClick = { onResolve(ConflictChoice.KEEP_PHONE) },
                     border = BorderStroke(1.dp, CyanElectric),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("conflict_keep_phone_button")
                 ) {
-                    Text("Телефон", style = MaterialTheme.typography.labelSmall, color = CyanElectric)
+                    Text("Телефон", style = MaterialTheme.typography.labelSmall, color = CyanElectric, maxLines = 1)
                 }
                 OutlinedButton(
                     onClick = { onResolve(ConflictChoice.TAKE_PC) },
                     border = BorderStroke(1.dp, GoldAmber),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("conflict_take_pc_button")
                 ) {
-                    Text("ПК", style = MaterialTheme.typography.labelSmall, color = GoldAmber)
+                    Text("ПК", style = MaterialTheme.typography.labelSmall, color = GoldAmber, maxLines = 1)
                 }
                 Button(
                     onClick = { onResolve(ConflictChoice.KEEP_BOTH) },
@@ -613,9 +637,12 @@ private fun MemoryConflictDialog(
                         containerColor = EmeraldOk,
                         contentColor = ObsidianBg
                     ),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("conflict_keep_both_button")
                 ) {
-                    Text("Оба", style = MaterialTheme.typography.labelSmall)
+                    Text("Оба", style = MaterialTheme.typography.labelSmall, maxLines = 1)
                 }
             }
         }

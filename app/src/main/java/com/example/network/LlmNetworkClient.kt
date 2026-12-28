@@ -1,5 +1,10 @@
 package com.example.network
 
+import com.example.data.ReadmeRagIndexer
+import com.example.model.MemoryEntry
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -11,6 +16,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 
 data class PcCommandResponse(
@@ -205,11 +211,247 @@ class LlmNetworkClient {
     }
   }
 
+  /**
+   * Pulls remote memory entries from PC Agent `POST /api/v1/memory/sync` (with fallback to
+   * `GET /api/v1/memory` on HTTP 404/405). Strictly filters outgoing payload to verified non-RAG entries.
+   */
+  suspend fun syncMemoryWithPc(
+    pcHost: String,
+    authToken: String,
+    localEntries: List<MemoryEntry>,
+  ): Result<List<MemoryEntry>> = withContext(Dispatchers.IO) {
+    runCatching {
+      val baseUrl = PcAddressValidator.validateBaseUrl(pcHost).getOrThrow()
+      val cleanToken = authToken.trim()
+      val url = "$baseUrl/api/v1/memory/sync"
+      val payload = JSONObject().apply {
+        put("action", "pull_and_merge")
+        put("entries", serializeEntriesForPcSync(localEntries))
+      }
+
+      val builder = Request.Builder()
+        .url(url)
+        .post(payload.toString().toRequestBody(jsonMediaType))
+        .header("Accept", "application/json")
+      if (cleanToken.isNotEmpty()) {
+        builder.header("Authorization", "Bearer $cleanToken")
+      }
+
+      pcStreamClient.newCall(builder.build()).execute().use { response ->
+        if (response.isRedirect) {
+          throw IllegalStateException("Перенаправление (HTTP ${response.code}) заблокировано для защиты токена.")
+        }
+        val body = response.body?.string().orEmpty()
+        if (response.code == 404 || response.code == 405) {
+          val getReq = Request.Builder().url("$baseUrl/api/v1/memory").get()
+            .header("Accept", "application/json")
+          if (cleanToken.isNotEmpty()) {
+            getReq.header("Authorization", "Bearer $cleanToken")
+          }
+          return@use pcStreamClient.newCall(getReq.build()).execute().use { getResp ->
+            if (getResp.isRedirect) {
+              throw IllegalStateException("Перенаправление (HTTP ${getResp.code}) заблокировано для защиты токена.")
+            }
+            val getBody = getResp.body?.string().orEmpty()
+            if (!getResp.isSuccessful) {
+              throw IllegalStateException("На ПК не найден endpoint /api/v1/memory/sync (HTTP ${response.code})")
+            }
+            parseRemoteMemoryEntries(getBody)
+          }
+        }
+        if (!response.isSuccessful) {
+          val errMsg = scrubSecret(
+            extractErrorMessage(body) ?: "HTTP ${response.code} ${response.message}",
+            cleanToken,
+          )
+          throw IllegalStateException("Memory sync error: $errMsg")
+        }
+        parseRemoteMemoryEntries(body)
+      }
+    }
+  }
+
+  /**
+   * Commits the resolved verified non-RAG entries back to PC Agent `POST /api/v1/memory/sync`.
+   */
+  suspend fun commitMemoryToPc(
+    pcHost: String,
+    authToken: String,
+    mergedEntries: List<MemoryEntry>,
+  ): Result<Unit> = withContext(Dispatchers.IO) {
+    runCatching {
+      val baseUrl = PcAddressValidator.validateBaseUrl(pcHost).getOrThrow()
+      val cleanToken = authToken.trim()
+      val url = "$baseUrl/api/v1/memory/sync"
+      val payload = JSONObject().apply {
+        put("action", "commit")
+        put("commit", true)
+        put("entries", serializeEntriesForPcSync(mergedEntries))
+      }
+
+      val builder = Request.Builder()
+        .url(url)
+        .post(payload.toString().toRequestBody(jsonMediaType))
+        .header("Accept", "application/json")
+      if (cleanToken.isNotEmpty()) {
+        builder.header("Authorization", "Bearer $cleanToken")
+      }
+
+      pcStreamClient.newCall(builder.build()).execute().use { response ->
+        if (response.isRedirect) {
+          throw IllegalStateException("Перенаправление (HTTP ${response.code}) заблокировано для защиты токена.")
+        }
+        if (!response.isSuccessful) {
+          val body = response.body?.string().orEmpty()
+          val errMsg = scrubSecret(
+            extractErrorMessage(body) ?: "HTTP ${response.code} ${response.message}",
+            cleanToken,
+          )
+          throw IllegalStateException("Memory commit error: $errMsg")
+        }
+      }
+    }
+  }
+
   companion object {
     const val MIN_PC_AGENT_VERSION = "1.0.8"
 
     fun buildPcCommandUrl(pcHost: String): Result<String> =
       PcAddressValidator.validateBaseUrl(pcHost).map { "$it/api/v1/command" }
+
+    /**
+     * Defense-in-depth filter ensuring STAGING drafts and local RAG chunks
+     * are NEVER serialized into outbound PC sync payloads.
+     */
+    fun serializeEntriesForPcSync(entries: List<MemoryEntry>): JSONArray {
+      val arr = JSONArray()
+      entries
+        .filter { !ReadmeRagIndexer.isRagSource(it.source) }
+        .filter { it.status.equals(MemoryEntry.STATUS_VERIFIED, ignoreCase = true) }
+        .forEach { entry ->
+          arr.put(
+            JSONObject().apply {
+              put("id", entry.id)
+              put("title", entry.title)
+              put("content", entry.content)
+              put("fact", entry.content)
+              put("source", entry.source)
+              put("timestamp", entry.timestamp)
+              put("updatedAt", entry.updatedAt)
+              put("status", entry.status)
+              put("confidence", entry.confidence)
+              put("expiresAt", entry.expiresAt)
+              if (!entry.generationId.isNullOrBlank()) {
+                put("generationId", entry.generationId)
+              }
+            },
+          )
+        }
+      return arr
+    }
+
+    fun parseRemoteMemoryEntries(raw: String): List<MemoryEntry> {
+      if (raw.isBlank()) return emptyList()
+      val root = JSONObject(raw)
+      val arr = root.optJSONArray("entries")
+        ?: root.optJSONArray("records")
+        ?: root.optJSONArray("facts")
+        ?: JSONArray()
+      val list = mutableListOf<MemoryEntry>()
+      for (i in 0 until arr.length()) {
+        val item = arr.opt(i)
+        when (item) {
+          is JSONObject -> {
+            val content = item.optString("content").ifBlank { item.optString("fact") }
+            if (content.isBlank()) continue
+            val id = item.optString("id").ifBlank {
+              "pc_${content.trim().lowercase(Locale.ROOT).hashCode()}"
+            }
+            val ts = parseTimestamp(item.opt("timestamp") ?: item.opt("created_at"))
+            val updated = parseTimestamp(item.opt("updatedAt") ?: item.opt("updated_at"), ts)
+            val rawStatus = item.optString("status", "").trim().lowercase(Locale.ROOT)
+            val status = when (rawStatus) {
+              MemoryEntry.STATUS_STAGING -> MemoryEntry.STATUS_STAGING
+              MemoryEntry.STATUS_VERIFIED -> MemoryEntry.STATUS_VERIFIED
+              else -> MemoryEntry.STATUS_VERIFIED
+            }
+            val defaultConf = if (status == MemoryEntry.STATUS_STAGING) {
+              MemoryEntry.DEFAULT_STAGING_CONFIDENCE
+            } else {
+              MemoryEntry.DEFAULT_VERIFIED_CONFIDENCE
+            }
+            val confidence = if (item.has("confidence") && !item.isNull("confidence")) {
+              item.optDouble("confidence", defaultConf).coerceIn(0.0, 1.0)
+            } else {
+              defaultConf
+            }
+            val expiresAt = when {
+              item.has("expiresAt") && !item.isNull("expiresAt") -> item.optLong("expiresAt", 0L)
+              item.has("expires_at") && !item.isNull("expires_at") -> item.optLong("expires_at", 0L)
+              else -> 0L
+            }
+            val generationId = item.optString("generationId", item.optString("generation_id", ""))
+              .takeIf { it.isNotBlank() }
+            list.add(
+              MemoryEntry(
+                id = id,
+                title = item.optString("title").ifBlank { "PC Fact" },
+                content = content,
+                source = item.optString("source").ifBlank { "PC" },
+                timestamp = ts,
+                updatedAt = updated,
+                status = status,
+                confidence = confidence,
+                expiresAt = expiresAt,
+                generationId = generationId,
+              ),
+            )
+          }
+          is JSONArray -> {
+            val fact = item.optString(0)
+            if (fact.isBlank()) continue
+            val ts = parseTimestamp(item.opt(1))
+            list.add(
+              MemoryEntry(
+                id = "pc_${fact.trim().lowercase(Locale.ROOT).hashCode()}",
+                title = "PC Fact",
+                content = fact,
+                source = "PC",
+                timestamp = ts,
+                updatedAt = ts,
+              ),
+            )
+          }
+        }
+      }
+      return list
+    }
+
+    internal fun parseTimestamp(raw: Any?, fallback: Long = System.currentTimeMillis()): Long {
+      return when (raw) {
+        is Number -> raw.toLong()
+        is String -> raw.toLongOrNull() ?: parseIsoTimestampApi24(raw) ?: fallback
+        else -> fallback
+      }
+    }
+
+    private fun parseIsoTimestampApi24(raw: String): Long? {
+      val trimmed = raw.trim()
+      val patterns = listOf(
+        "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+        "yyyy-MM-dd'T'HH:mm:ss'Z'",
+        "yyyy-MM-dd'T'HH:mm:ssXXX",
+      )
+      for (pattern in patterns) {
+        val parsed = runCatching {
+          SimpleDateFormat(pattern, Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+          }.parse(trimmed)?.time
+        }.getOrNull()
+        if (parsed != null) return parsed
+      }
+      return null
+    }
 
     internal fun scrubSecret(message: String, secret: String): String {
       if (secret.isEmpty() || message.isEmpty()) return message

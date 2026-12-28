@@ -1,14 +1,23 @@
 package com.example.viewmodel
 
 import android.app.Application
+import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.MemoryDatabaseHelper
+import com.example.data.MemorySyncEngine
+import com.example.data.MemorySyncOutcome
+import com.example.data.MemorySyncSummary
+import com.example.data.NetworkPcMemorySyncClient
+import com.example.data.PcMemorySyncClient
+import com.example.data.PendingSyncContext
 import com.example.data.ReadmeRagIndexer
 import com.example.model.ConflictResolutionMode
 import com.example.model.MemoryConflict
 import com.example.model.MemoryEntry
+import com.example.model.PcAgentUiState
 import com.example.model.RagDocumentSummary
+import com.example.security.SecureTokenStore
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -36,6 +45,7 @@ data class MemoryUiState(
     val memoryConflictMode: ConflictResolutionMode = ConflictResolutionMode.LAST_WRITE_WINS,
     val isSyncingMemory: Boolean = false,
     val lastSyncTime: Long = 0L,
+    val lastSyncSummary: MemorySyncSummary? = null,
     val memorySyncStatus: String? = null,
     val fts5Ready: Boolean = false,
     val message: String? = null
@@ -44,11 +54,20 @@ data class MemoryUiState(
 class MemoryViewModel(application: Application) : AndroidViewModel(application) {
 
     private val dbHelper = MemoryDatabaseHelper(application.applicationContext)
+    private val modePrefs = application.applicationContext.getSharedPreferences(MODE_PREFS_NAME, Context.MODE_PRIVATE)
+    private val tokenStore = SecureTokenStore(application.applicationContext)
+    private var syncEngine: MemorySyncEngine = MemorySyncEngine(dbHelper, NetworkPcMemorySyncClient())
+    private var pendingSyncContext: PendingSyncContext? = null
 
-    private val _uiState = MutableStateFlow(MemoryUiState())
+    private val _uiState = MutableStateFlow(
+        MemoryUiState(
+            lastSyncTime = modePrefs.getLong(KEY_LAST_SYNC_TIME, 0L)
+        )
+    )
     val uiState: StateFlow<MemoryUiState> = _uiState.asStateFlow()
 
     private var searchJob: Job? = null
+    private var syncJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -58,6 +77,10 @@ class MemoryViewModel(application: Application) : AndroidViewModel(application) 
             }
             reloadEntries()
         }
+    }
+
+    internal fun setSyncClientForTest(client: PcMemorySyncClient) {
+        syncEngine = MemorySyncEngine(dbHelper, client)
     }
 
     fun reloadEntries() {
@@ -109,12 +132,34 @@ class MemoryViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    /**
+     * Manual-only memory sync with PC Agent (never invoked automatically).
+     */
     fun onSyncMemory() {
+        if (_uiState.value.isSyncingMemory) return
+        val pcHost = modePrefs.getString(KEY_PC_HOST, PcAgentUiState.DEFAULT_HOST)
+            ?.ifBlank { PcAgentUiState.DEFAULT_HOST }
+            ?: PcAgentUiState.DEFAULT_HOST
+        val authToken = tokenStore.loadToken()
+        val conflictMode = _uiState.value.memoryConflictMode
+
         _uiState.update {
             it.copy(
-                memorySyncStatus = "Синхронизация с ПК пока не подключена (этап памяти офлайн).",
-                message = "Синхронизация с ПК пока не подключена"
+                isSyncingMemory = true,
+                memorySyncStatus = "Синхронизация с $pcHost..."
             )
+        }
+
+        syncJob?.cancel()
+        syncJob = viewModelScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                syncEngine.performSync(
+                    pcHost = pcHost,
+                    authToken = authToken,
+                    conflictMode = conflictMode
+                )
+            }
+            applySyncOutcome(outcome)
         }
     }
 
@@ -140,29 +185,66 @@ class MemoryViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun resolveConflict(conflictId: String, choice: ConflictChoice) {
+        val pending = pendingSyncContext ?: return
+        val pcHost = modePrefs.getString(KEY_PC_HOST, PcAgentUiState.DEFAULT_HOST)
+            ?.ifBlank { PcAgentUiState.DEFAULT_HOST }
+            ?: PcAgentUiState.DEFAULT_HOST
+        val authToken = tokenStore.loadToken()
+
         viewModelScope.launch {
-            val conflict = _uiState.value.pendingMemoryConflicts.firstOrNull { it.id == conflictId }
-                ?: return@launch
-            withContext(Dispatchers.IO) {
-                when (choice) {
-                    ConflictChoice.KEEP_PHONE -> dbHelper.upsertEntry(conflict.localEntry)
-                    ConflictChoice.TAKE_PC -> dbHelper.upsertEntry(conflict.remoteEntry)
-                    ConflictChoice.KEEP_BOTH -> {
-                        dbHelper.upsertEntry(conflict.localEntry)
-                        dbHelper.upsertEntry(
-                            conflict.remoteEntry.copy(
-                                id = "${conflict.remoteEntry.id}_pc_${System.currentTimeMillis()}"
-                            )
-                        )
-                    }
-                }
-            }
-            _uiState.update { state ->
-                state.copy(
-                    pendingMemoryConflicts = state.pendingMemoryConflicts.filterNot { it.id == conflictId }
+            val outcome = withContext(Dispatchers.IO) {
+                syncEngine.resolveConflict(
+                    pending = pending,
+                    conflictId = conflictId,
+                    choice = choice,
+                    pcHost = pcHost,
+                    authToken = authToken
                 )
             }
-            reloadEntries()
+            applySyncOutcome(outcome)
+        }
+    }
+
+    private fun applySyncOutcome(outcome: MemorySyncOutcome) {
+        when (outcome) {
+            is MemorySyncOutcome.Completed -> {
+                pendingSyncContext = null
+                val syncTime = System.currentTimeMillis()
+                modePrefs.edit().putLong(KEY_LAST_SYNC_TIME, syncTime).apply()
+                val statusText = outcome.summary.formatStatus()
+                _uiState.update {
+                    it.copy(
+                        isSyncingMemory = false,
+                        pendingMemoryConflicts = emptyList(),
+                        lastSyncTime = syncTime,
+                        lastSyncSummary = outcome.summary,
+                        memorySyncStatus = statusText,
+                        message = statusText
+                    )
+                }
+                reloadEntries()
+            }
+            is MemorySyncOutcome.NeedsResolution -> {
+                pendingSyncContext = outcome.pending
+                val remaining = outcome.pending.remainingConflicts
+                val statusText = "Обнаружено конфликтов: ${remaining.size} — требуется выбор"
+                _uiState.update {
+                    it.copy(
+                        isSyncingMemory = false,
+                        pendingMemoryConflicts = remaining,
+                        memorySyncStatus = statusText
+                    )
+                }
+            }
+            is MemorySyncOutcome.Failed -> {
+                _uiState.update {
+                    it.copy(
+                        isSyncingMemory = false,
+                        memorySyncStatus = outcome.message,
+                        message = outcome.message
+                    )
+                }
+            }
         }
     }
 
@@ -246,6 +328,7 @@ class MemoryViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         searchJob?.cancel()
+        syncJob?.cancel()
         dbHelper.close()
         super.onCleared()
     }
@@ -257,4 +340,10 @@ class MemoryViewModel(application: Application) : AndroidViewModel(application) 
         val ragCount: Int,
         val ftsReady: Boolean
     )
+
+    companion object {
+        private const val MODE_PREFS_NAME = "sovereign_shell_s_mode_prefs"
+        private const val KEY_PC_HOST = "pc_host"
+        private const val KEY_LAST_SYNC_TIME = "memory_last_sync_time"
+    }
 }
