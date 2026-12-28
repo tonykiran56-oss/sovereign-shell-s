@@ -3,6 +3,7 @@ package com.example.engine
 import android.content.Context
 import android.os.SystemClock
 import com.example.model.ComputeBackend
+import com.example.model.GenerationConfig
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.Conversation
@@ -10,6 +11,7 @@ import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.SamplerConfig
+import com.google.ai.edge.litertlm.ThinkingConfig
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
@@ -36,6 +38,9 @@ class LiteRtEngine(
 
   @Volatile
   private var loadedBackend: ComputeBackend? = null
+
+  @Volatile
+  private var activeConversationConfig: GenerationConfig? = null
 
   private val initializedFlag = AtomicBoolean(false)
   private val generatingFlag = AtomicBoolean(false)
@@ -116,7 +121,10 @@ class LiteRtEngine(
       }
     }
 
-  override fun generate(prompt: String): Flow<String> = flow {
+  override fun generate(
+    prompt: String,
+    generationConfig: GenerationConfig,
+  ): Flow<String> = flow {
     val activeEngine = lifecycleMutex.withLock {
       val current = engine
       if (!initializedFlag.get() || current == null || engineClosedFlag.get()) {
@@ -132,17 +140,32 @@ class LiteRtEngine(
     activeGenerationDone = doneSignal
     generatingFlag.set(true)
     cancelRequested.set(false)
+    val thinkingConfig = ThinkingConfig(
+      enableThinking = generationConfig.enableThinking,
+      thinkingTokenBudget = generationConfig.thinkingTokenBudget,
+    )
+    val thinkFilter = ThinkTagFilter()
 
     try {
-      val activeConversation = ensureConversation(activeEngine)
-      activeConversation.sendMessageAsync(prompt).collect { message ->
+      val activeConversation = ensureConversation(activeEngine, generationConfig)
+      activeConversation.sendMessageAsync(
+        text = prompt,
+        maxOutputToken = generationConfig.maxOutputToken,
+        thinkingConfig = thinkingConfig,
+      ).collect { message ->
         if (cancelRequested.get()) {
           throw CancellationException("Генерация остановлена пользователем.")
         }
-        val chunk = message.toString()
-        if (chunk.isNotEmpty()) {
-          emit(chunk)
+        // Read only visible contents; message.channels carries separate reasoning channels.
+        val rawChunk = message.contents.toString()
+        val visibleChunk = thinkFilter.process(rawChunk)
+        if (visibleChunk.isNotEmpty()) {
+          emit(visibleChunk)
         }
+      }
+      val trailing = thinkFilter.flush()
+      if (trailing.isNotEmpty()) {
+        emit(trailing)
       }
     } catch (ce: CancellationException) {
       conversationNeedsReset.set(true)
@@ -184,10 +207,18 @@ class LiteRtEngine(
     }
   }
 
-  private suspend fun ensureConversation(activeEngine: Engine): Conversation =
+  private suspend fun ensureConversation(
+    activeEngine: Engine,
+    generationConfig: GenerationConfig,
+  ): Conversation =
     lifecycleMutex.withLock {
       val existing = conversation
-      if (existing != null && !conversationClosedFlag.get() && !conversationNeedsReset.get()) {
+      if (
+        existing != null &&
+        !conversationClosedFlag.get() &&
+        !conversationNeedsReset.get() &&
+        activeConversationConfig == generationConfig
+      ) {
         return@withLock existing
       }
 
@@ -201,10 +232,16 @@ class LiteRtEngine(
             topP = DEFAULT_TOP_P,
             temperature = DEFAULT_TEMPERATURE,
           ),
+          maxOutputToken = generationConfig.maxOutputToken,
+          thinkingConfig = ThinkingConfig(
+            enableThinking = generationConfig.enableThinking,
+            thinkingTokenBudget = generationConfig.thinkingTokenBudget,
+          ),
         ),
       )
 
       conversation = newConversation
+      activeConversationConfig = generationConfig
       conversationClosedFlag.set(false)
       conversationNeedsReset.set(false)
       newConversation
@@ -229,6 +266,7 @@ class LiteRtEngine(
   private fun closeConversationLocked() {
     val current = conversation
     conversation = null
+    activeConversationConfig = null
     if (current != null && conversationClosedFlag.compareAndSet(false, true)) {
       try {
         current.close()

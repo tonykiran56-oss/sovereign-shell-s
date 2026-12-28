@@ -1169,6 +1169,9 @@ class BenchmarkViewModel(
     }
     _uiState.update { it.copy(lastResponseFromQuickAction = false) }
 
+    val activeMode = _uiState.value.activeMode
+    val activeSpec = _uiState.value.modelSpec
+    val generationConfig = activeMode.generationConfig
     val activeBackend = llmEngine.activeBackend ?: _uiState.value.selectedBackend
     val loadDuration = (_uiState.value.engineState as? EngineState.Ready)?.loadDurationMs
       ?: _uiState.value.metrics.engineLoadMs
@@ -1227,6 +1230,11 @@ class BenchmarkViewModel(
           lastRagChunkCount = ragCount,
           lastErrorText = null,
           metrics = BenchmarkMetrics(
+            chatModeLabel = activeMode.label,
+            modelDisplayName = activeSpec.displayName,
+            thinkingEnabled = generationConfig.enableThinking,
+            thinkingTokenBudget = generationConfig.thinkingTokenBudget,
+            maxOutputToken = generationConfig.maxOutputToken,
             engineLoadMs = loadDuration,
             timeToFirstTokenMs = null,
             totalGenerationMs = null,
@@ -1242,7 +1250,7 @@ class BenchmarkViewModel(
       }
 
       try {
-        llmEngine.generate(fullPrompt).collect { chunk ->
+        llmEngine.generate(fullPrompt, generationConfig).collect { chunk ->
           val now = SystemClock.elapsedRealtime()
           if (firstTokenMs == null) {
             firstTokenMs = now - startMs
@@ -1320,7 +1328,13 @@ class BenchmarkViewModel(
   fun buildDiagnosticReport(): String {
     val state = _uiState.value
     val tts = ttsManager.state.value
+    val activeGenConfig = state.activeMode.generationConfig
     val mergedMetrics = state.metrics.copy(
+      chatModeLabel = state.metrics.chatModeLabel ?: state.activeMode.label,
+      modelDisplayName = state.metrics.modelDisplayName ?: state.modelSpec.displayName,
+      thinkingEnabled = state.metrics.thinkingEnabled ?: activeGenConfig.enableThinking,
+      thinkingTokenBudget = state.metrics.thinkingTokenBudget ?: activeGenConfig.thinkingTokenBudget,
+      maxOutputToken = state.metrics.maxOutputToken ?: activeGenConfig.maxOutputToken,
       ttsVoiceName = state.metrics.ttsVoiceName ?: tts.selectedVoiceName,
       ttsRequiresNetwork = state.metrics.ttsRequiresNetwork ?: tts.selectedVoiceRequiresNetwork,
       ttsTimeToFirstAudioMs = state.metrics.ttsTimeToFirstAudioMs ?: tts.lastFirstAudioMs,

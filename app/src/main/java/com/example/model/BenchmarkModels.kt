@@ -36,13 +36,44 @@ data class ModelSpec(
   }
 }
 
+data class GenerationConfig(
+  val enableThinking: Boolean,
+  val thinkingTokenBudget: Int,
+  val maxOutputToken: Int,
+)
+
 enum class ChatMode(
   val label: String,
   val defaultModelId: String,
+  val generationConfig: GenerationConfig,
 ) {
-  CHAT("Чат", ModelSpec.QWEN_3_5_0_8B.id),
-  REASONING("Рассуждения", ModelSpec.GEMMA_4_E2B_IT.id),
-  CODE("Код", ModelSpec.GEMMA_4_E2B_IT.id),
+  CHAT(
+    label = "Чат",
+    defaultModelId = ModelSpec.QWEN_3_5_0_8B.id,
+    generationConfig = GenerationConfig(
+      enableThinking = false,
+      thinkingTokenBudget = 0,
+      maxOutputToken = 384,
+    ),
+  ),
+  REASONING(
+    label = "Рассуждения",
+    defaultModelId = ModelSpec.GEMMA_4_E2B_IT.id,
+    generationConfig = GenerationConfig(
+      enableThinking = true,
+      thinkingTokenBudget = 512,
+      maxOutputToken = 768,
+    ),
+  ),
+  CODE(
+    label = "Код",
+    defaultModelId = ModelSpec.GEMMA_4_E2B_IT.id,
+    generationConfig = GenerationConfig(
+      enableThinking = false,
+      thinkingTokenBudget = 0,
+      maxOutputToken = 512,
+    ),
+  ),
   ;
 
   companion object {
@@ -100,6 +131,11 @@ sealed interface EngineState {
 }
 
 data class BenchmarkMetrics(
+  val chatModeLabel: String? = null,
+  val modelDisplayName: String? = null,
+  val thinkingEnabled: Boolean? = null,
+  val thinkingTokenBudget: Int? = null,
+  val maxOutputToken: Int? = null,
   val engineLoadMs: Long? = null,
   val timeToFirstTokenMs: Long? = null,
   val totalGenerationMs: Long? = null,
@@ -167,7 +203,26 @@ object BenchmarkReportFormatter {
       appendLine("Устройство: ${deviceInfo.manufacturer} ${deviceInfo.model}")
       appendLine("Android: ${deviceInfo.androidRelease} (API ${deviceInfo.sdkInt})")
       appendLine("ABI: ${deviceInfo.supportedAbis}")
-      appendLine("Модель: ${modelInfo.fileName}")
+      appendLine("Режим: ${metrics.chatModeLabel ?: "—"}")
+      appendLine(
+        "Модель: ${
+          if (!metrics.modelDisplayName.isNullOrBlank()) {
+            "${metrics.modelDisplayName} (${modelInfo.fileName})"
+          } else {
+            modelInfo.fileName
+          }
+        }",
+      )
+      appendLine(
+        "Рассуждения: ${
+          when (metrics.thinkingEnabled) {
+            true -> "вкл (бюджет ${metrics.thinkingTokenBudget ?: 0} ток.)"
+            false -> "выкл (бюджет ${metrics.thinkingTokenBudget ?: 0} ток.)"
+            null -> "—"
+          }
+        }",
+      )
+      appendLine("Лимит токенов ответа: ${metrics.maxOutputToken?.toString() ?: "—"}")
       appendLine("Размер файла: ${modelInfo.sizeBytes} Б (${ByteFormatter.formatBytes(modelInfo.sizeBytes)})")
       appendLine("Статус SHA256: ${modelInfo.verificationStatus.name}")
       if (!modelInfo.sha256.isNullOrBlank()) {

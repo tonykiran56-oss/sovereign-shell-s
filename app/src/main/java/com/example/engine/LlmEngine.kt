@@ -1,6 +1,8 @@
 package com.example.engine
 
+import com.example.model.ChatMode
 import com.example.model.ComputeBackend
+import com.example.model.GenerationConfig
 import kotlinx.coroutines.flow.Flow
 
 interface LlmEngine {
@@ -10,7 +12,10 @@ interface LlmEngine {
 
   suspend fun load(modelPath: String, backend: ComputeBackend): Long
 
-  fun generate(prompt: String): Flow<String>
+  fun generate(
+    prompt: String,
+    generationConfig: GenerationConfig = ChatMode.CHAT.generationConfig,
+  ): Flow<String>
 
   fun cancel()
 
