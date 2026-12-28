@@ -69,6 +69,7 @@ import com.example.model.ModelTransferState
 import com.example.ui.components.BackendSectionCard
 import com.example.ui.components.MetricsSectionCard
 import com.example.ui.components.ModelSectionCard
+import com.example.ui.components.TtsSectionCard
 import com.example.ui.theme.SovereignTheme
 
 @Composable
@@ -111,6 +112,7 @@ fun BenchmarkScreen(
       PromptComposerBar(
         promptText = uiState.promptText,
         isGenerating = uiState.isGenerating,
+        isSpeaking = uiState.ttsState.isSpeaking,
         canSend = uiState.isEngineLoaded && !uiState.isGenerating,
         injectRagContext = uiState.injectRagContext,
         lastRagChunkCount = uiState.lastRagChunkCount,
@@ -187,6 +189,14 @@ fun BenchmarkScreen(
           isGenerating = uiState.isGenerating,
           wasStopped = uiState.metrics.wasStoppedByUser,
           onClearOutput = viewModel::clearOutput,
+        )
+
+        TtsSectionCard(
+          ttsState = uiState.ttsState,
+          onToggleEnabled = viewModel::setTtsEnabled,
+          onRateChange = viewModel::setTtsSpeechRate,
+          onPitchChange = viewModel::setTtsPitch,
+          onTestVoice = viewModel::testTtsVoice,
         )
 
         Spacer(Modifier.height(8.dp))
@@ -438,6 +448,7 @@ private fun OutputBadge(
 private fun PromptComposerBar(
   promptText: String,
   isGenerating: Boolean,
+  isSpeaking: Boolean,
   canSend: Boolean,
   injectRagContext: Boolean,
   lastRagChunkCount: Int,
@@ -540,10 +551,10 @@ private fun PromptComposerBar(
             )
           }
 
-          // Stop button is always visible and accessible per specification rule 3.
+          // Stop button is always visible and stops both generation and TTS speech.
           Button(
             onClick = onStop,
-            enabled = isGenerating,
+            enabled = isGenerating || isSpeaking,
             colors = ButtonDefaults.buttonColors(
               containerColor = MaterialTheme.colorScheme.error,
               contentColor = MaterialTheme.colorScheme.onError,

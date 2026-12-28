@@ -50,6 +50,21 @@
     <string name="metric_backend">Фактический бэкенд</string>
     <string name="metric_empty">—</string>
 
+    <string name="section_tts_title">Озвучка (TTS)</string>
+    <string name="tts_enable_label">Озвучивать ответы</string>
+    <string name="tts_rate_label">Скорость: %1$s×</string>
+    <string name="tts_pitch_label">Тон: %1$s×</string>
+    <string name="btn_test_voice">Проверить голос</string>
+    <string name="tts_status_initializing">Инициализация TTS…</string>
+    <string name="tts_status_ready">Русский голос готов</string>
+    <string name="tts_status_speaking">Идёт озвучка…</string>
+    <string name="tts_status_disabled">Озвучка выключена</string>
+    <string name="tts_status_ru_missing">Русский голос TTS не установлен. Автопереключение на английский отключено.</string>
+    <string name="tts_status_engine_error">Служба TTS недоступна на этом устройстве.</string>
+    <string name="tts_test_phrase">Проверка голоса. Локальная озвучка работает.</string>
+    <string name="cd_tts_icon">Озвучка ответов</string>
+    <string name="cd_test_voice_icon">Проверить голос</string>
+
     <string name="section_output_title">Ответ (поток)</string>
     <string name="output_placeholder">Введите запрос ниже и нажмите «Отправить». Ответ появится потоком.</string>
     <string name="output_stopped_badge">Остановлено пользователем</string>

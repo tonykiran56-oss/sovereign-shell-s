@@ -143,7 +143,8 @@ class MainActivity : ComponentActivity() {
                 onDeleteMemory = memoryViewModel::deleteMemoryEntry,
                 onConfirmStaging = memoryViewModel::confirmStagingEntry,
                 onDeleteStaging = memoryViewModel::deleteStagingEntry,
-                onShowMessage = memoryViewModel::notifyMessage
+                onShowMessage = memoryViewModel::notifyMessage,
+                onSearchQueryChange = memoryViewModel::updateSearchQuery
               )
             }
           }

@@ -7,6 +7,10 @@ import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
+import com.example.R
+import com.example.audio.StreamSentenceBuffer
+import com.example.audio.StreamingTtsManager
+import com.example.audio.TtsUiState
 import com.example.data.MemoryDatabaseHelper
 import com.example.data.ModelManager
 import com.example.data.TransferEvent
@@ -42,6 +46,7 @@ data class BenchmarkUiState(
   val responseText: String = "",
   val injectRagContext: Boolean = true,
   val lastRagChunkCount: Int = 0,
+  val ttsState: TtsUiState = TtsUiState(),
   val metrics: BenchmarkMetrics = BenchmarkMetrics(),
   val lastErrorText: String? = null,
   val transientMessage: String? = null,
@@ -66,6 +71,7 @@ class BenchmarkViewModel(
   private val modelManager = ModelManager(application.applicationContext)
   private val memoryDb = MemoryDatabaseHelper(application.applicationContext)
   private val llmEngine: LlmEngine = LiteRtEngine(application.applicationContext)
+  private val ttsManager = StreamingTtsManager(application.applicationContext, viewModelScope)
 
   private val deviceInfo = DeviceInfo(
     manufacturer = Build.MANUFACTURER.orEmpty(),
@@ -80,6 +86,7 @@ class BenchmarkViewModel(
     BenchmarkUiState(
       localModel = modelManager.inspectLocalModel(),
       availableStorageBytes = modelManager.getAvailableStorageBytes(),
+      ttsState = ttsManager.state.value,
     ),
   )
   val uiState: StateFlow<BenchmarkUiState> = _uiState.asStateFlow()
@@ -87,6 +94,14 @@ class BenchmarkViewModel(
   private var transferJob: Job? = null
   private var engineLoadJob: Job? = null
   private var generationJob: Job? = null
+
+  init {
+    viewModelScope.launch {
+      ttsManager.state.collect { ttsSnapshot ->
+        _uiState.update { it.copy(ttsState = ttsSnapshot) }
+      }
+    }
+  }
 
   fun refreshStorageAndModel() {
     _uiState.update { state ->
@@ -381,6 +396,28 @@ class BenchmarkViewModel(
     _uiState.update { it.copy(injectRagContext = !it.injectRagContext) }
   }
 
+  fun setTtsEnabled(enabled: Boolean) {
+    ttsManager.setEnabled(enabled)
+  }
+
+  fun setTtsSpeechRate(rate: Float) {
+    ttsManager.setSpeechRate(rate)
+  }
+
+  fun setTtsPitch(pitch: Float) {
+    ttsManager.setPitch(pitch)
+  }
+
+  fun testTtsVoice() {
+    val phrase = getApplication<Application>().getString(R.string.tts_test_phrase)
+    val started = ttsManager.speakTestPhrase(phrase)
+    if (!started) {
+      val fallbackMsg = ttsManager.state.value.statusMessage
+        ?: getApplication<Application>().getString(R.string.tts_status_ru_missing)
+      _uiState.update { it.copy(transientMessage = fallbackMsg) }
+    }
+  }
+
   fun clearOutput() {
     if (_uiState.value.isGenerating) return
     _uiState.update { state ->
@@ -449,6 +486,19 @@ class BenchmarkViewModel(
       var firstTokenMs: Long? = null
       val accumulated = StringBuilder()
       var stoppedByUser = false
+      var failedWithError = false
+
+      val sentenceBuffer = StreamSentenceBuffer()
+      val ttsSnapshot = ttsManager.state.value
+      val ttsActive = ttsSnapshot.enabled && ttsSnapshot.isRussianReady
+      if (ttsSnapshot.enabled && ttsSnapshot.hasVoiceIssue) {
+        val warning = ttsSnapshot.statusMessage
+          ?: getApplication<Application>().getString(R.string.tts_status_ru_missing)
+        _uiState.update { it.copy(transientMessage = warning) }
+      }
+      if (ttsActive) {
+        ttsManager.startQueue()
+      }
 
       _uiState.update { state ->
         state.copy(
@@ -475,6 +525,11 @@ class BenchmarkViewModel(
             firstTokenMs = now - startMs
           }
           accumulated.append(chunk)
+          if (ttsActive) {
+            sentenceBuffer.append(chunk).forEach { sentence ->
+              ttsManager.enqueueSentence(sentence)
+            }
+          }
           _uiState.update { state ->
             state.copy(
               responseText = accumulated.toString(),
@@ -487,9 +542,16 @@ class BenchmarkViewModel(
             )
           }
         }
+        if (ttsActive && !stoppedByUser && !failedWithError) {
+          sentenceBuffer.flush()?.let { ttsManager.enqueueSentence(it) }
+          ttsManager.finishQueue()
+        }
       } catch (_: CancellationException) {
         stoppedByUser = true
+        if (ttsActive) ttsManager.cancelQueue()
       } catch (t: Throwable) {
+        failedWithError = true
+        if (ttsActive) ttsManager.cancelQueue()
         val msg = t.message?.takeIf { it.isNotBlank() } ?: t::class.java.simpleName
         _uiState.update { state ->
           state.copy(
@@ -525,6 +587,7 @@ class BenchmarkViewModel(
   fun stopGeneration() {
     llmEngine.cancel()
     generationJob?.cancel()
+    ttsManager.cancelQueue()
   }
 
   fun buildDiagnosticReport(): String {
@@ -547,6 +610,7 @@ class BenchmarkViewModel(
   }
 
   private suspend fun stopGenerationAndWait() {
+    ttsManager.cancelQueue()
     val job = generationJob
     if (job?.isActive == true) {
       llmEngine.cancel()
@@ -561,6 +625,7 @@ class BenchmarkViewModel(
     engineLoadJob?.cancel()
     llmEngine.cancel()
     generationJob?.cancel()
+    ttsManager.shutdown()
     memoryDb.close()
     // Best-effort async close without blocking main thread.
     val engineRef = llmEngine

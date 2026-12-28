@@ -11,6 +11,7 @@ import com.example.model.MemoryEntry
 import com.example.model.RagDocumentSummary
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,6 +27,9 @@ enum class ConflictChoice {
 
 data class MemoryUiState(
     val memoryEntries: List<MemoryEntry> = emptyList(),
+    val displayedEntries: List<MemoryEntry> = emptyList(),
+    val searchQuery: String = "",
+    val searchUsedFts5: Boolean = false,
     val ragDocuments: List<RagDocumentSummary> = emptyList(),
     val ragChunkCount: Int = 0,
     val pendingMemoryConflicts: List<MemoryConflict> = emptyList(),
@@ -44,6 +48,8 @@ class MemoryViewModel(application: Application) : AndroidViewModel(application) 
     private val _uiState = MutableStateFlow(MemoryUiState())
     val uiState: StateFlow<MemoryUiState> = _uiState.asStateFlow()
 
+    private var searchJob: Job? = null
+
     init {
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
@@ -55,21 +61,50 @@ class MemoryViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun reloadEntries() {
+        val currentQuery = _uiState.value.searchQuery
         viewModelScope.launch {
             val snapshot = withContext(Dispatchers.IO) {
                 val entries = dbHelper.getAllEntries()
+                val searchRes = if (currentQuery.isBlank()) {
+                    MemoryDatabaseHelper.MemorySearchResult(entries = entries, usedFts5 = false)
+                } else {
+                    dbHelper.searchEntries(query = currentQuery, includeStaging = true)
+                }
                 val ragDocs = dbHelper.getRagDocumentSummaries()
                 val ragCount = dbHelper.countRagChunks()
                 val ftsReady = dbHelper.isFts5Ready()
-                Quad(entries, ragDocs, ragCount, ftsReady)
+                ReloadSnapshot(entries, searchRes, ragDocs, ragCount, ftsReady)
             }
             _uiState.update { state ->
+                val keepSearchResults = state.searchQuery == currentQuery
                 state.copy(
-                    memoryEntries = snapshot.first,
-                    ragDocuments = snapshot.second,
-                    ragChunkCount = snapshot.third,
-                    fts5Ready = snapshot.fourth
+                    memoryEntries = snapshot.entries,
+                    displayedEntries = if (keepSearchResults) snapshot.searchResult.entries else state.displayedEntries,
+                    searchUsedFts5 = if (keepSearchResults) snapshot.searchResult.usedFts5 else state.searchUsedFts5,
+                    ragDocuments = snapshot.ragDocs,
+                    ragChunkCount = snapshot.ragCount,
+                    fts5Ready = snapshot.ftsReady
                 )
+            }
+        }
+    }
+
+    fun updateSearchQuery(query: String) {
+        _uiState.update { it.copy(searchQuery = query) }
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                dbHelper.searchEntries(query = query, includeStaging = true)
+            }
+            _uiState.update { state ->
+                if (state.searchQuery == query) {
+                    state.copy(
+                        displayedEntries = res.entries,
+                        searchUsedFts5 = res.usedFts5
+                    )
+                } else {
+                    state
+                }
             }
         }
     }
@@ -210,14 +245,16 @@ class MemoryViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     override fun onCleared() {
+        searchJob?.cancel()
         dbHelper.close()
         super.onCleared()
     }
 
-    private data class Quad<A, B, C, D>(
-        val first: A,
-        val second: B,
-        val third: C,
-        val fourth: D
+    private data class ReloadSnapshot(
+        val entries: List<MemoryEntry>,
+        val searchResult: MemoryDatabaseHelper.MemorySearchResult,
+        val ragDocs: List<RagDocumentSummary>,
+        val ragCount: Int,
+        val ftsReady: Boolean
     )
 }

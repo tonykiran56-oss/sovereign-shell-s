@@ -672,6 +672,93 @@ class MemoryDatabaseHelper(context: Context) :
         ).take(limit)
     }
 
+    data class MemorySearchResult(
+        val entries: List<MemoryEntry>,
+        val usedFts5: Boolean
+    )
+
+    /**
+     * Searches all memory entries for the Memory screen UI via FTS5 + BM25 (with Kotlin fallback
+     * if FTS5 is unavailable or the query has no FTS5 tokens). Unlike [searchRagContext], this
+     * includes `staging` drafts when [includeStaging] is true.
+     */
+    fun searchEntries(
+        query: String,
+        includeStaging: Boolean = true,
+        limit: Int = 100
+    ): MemorySearchResult {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) {
+            val all = getAllEntries().filter {
+                includeStaging || it.status.equals(MemoryEntry.STATUS_VERIFIED, ignoreCase = true)
+            }
+            return MemorySearchResult(entries = all, usedFts5 = false)
+        }
+
+        val ftsMatch = buildFts5MatchQuery(trimmed)
+        if (fts5Available && ftsMatch.isNotBlank()) {
+            val ftsResult = runCatching {
+                queryEntriesFts5(ftsMatch, includeStaging = includeStaging, limit = limit)
+            }
+            if (ftsResult.isSuccess) {
+                return MemorySearchResult(entries = ftsResult.getOrThrow(), usedFts5 = true)
+            } else {
+                fts5Available = false
+            }
+        }
+
+        val pool = getAllEntries().filter {
+            includeStaging || it.status.equals(MemoryEntry.STATUS_VERIFIED, ignoreCase = true)
+        }
+        val scored = scoreEntries(pool, trimmed, limit = limit, fallbackRecentCount = 0)
+        if (scored.isNotEmpty() || tokenize(trimmed.lowercase(Locale.ROOT)).isNotEmpty()) {
+            return MemorySearchResult(entries = scored, usedFts5 = false)
+        }
+
+        val lower = trimmed.lowercase(Locale.ROOT)
+        val substringMatches = pool.filter { entry ->
+            entry.title.lowercase(Locale.ROOT).contains(lower) ||
+                entry.content.lowercase(Locale.ROOT).contains(lower) ||
+                entry.source.lowercase(Locale.ROOT).contains(lower)
+        }.take(limit)
+        return MemorySearchResult(entries = substringMatches, usedFts5 = false)
+    }
+
+    private fun queryEntriesFts5(
+        matchQuery: String,
+        includeStaging: Boolean,
+        limit: Int
+    ): List<MemoryEntry> {
+        if (limit <= 0) return emptyList()
+        val now = System.currentTimeMillis()
+        val statusClause = if (includeStaging) {
+            ""
+        } else {
+            "AND LOWER(COALESCE(f.status, 'verified')) = 'verified'"
+        }
+        val sql = """
+            SELECT f.remote_id, f.title, f.fact, f.source, f.timestamp, f.updated_at, f.id,
+                   COALESCE(f.status, 'verified'), COALESCE(f.confidence, 0.9),
+                   COALESCE(f.expires_at, 0), f.generation_id,
+                   (bm25($TABLE_FACTS_FTS, 2.0, 1.0, 0.2) * (0.5 + COALESCE(f.confidence, 0.4))) AS weighted_rank
+            FROM $TABLE_FACTS_FTS
+            JOIN $TABLE_FACTS f ON f.id = $TABLE_FACTS_FTS.rowid
+            WHERE $TABLE_FACTS_FTS MATCH ?
+              $statusClause
+              AND (f.expires_at = 0 OR f.expires_at IS NULL OR f.expires_at >= ?)
+            ORDER BY weighted_rank ASC, f.updated_at DESC
+            LIMIT ?
+        """.trimIndent()
+        val results = mutableListOf<MemoryEntry>()
+        readableDatabase.rawQuery(sql, arrayOf(matchQuery, now.toString(), limit.toString())).use { cursor ->
+            while (cursor.moveToNext()) {
+                val entry = readEntryFromCursor(cursor)
+                if (entry != null) results.add(entry)
+            }
+        }
+        return results
+    }
+
     private fun scoreEntries(
         pool: List<MemoryEntry>,
         query: String,

@@ -97,24 +97,14 @@ fun MemoryScreen(
     onConfirmStaging: (String) -> Unit = {},
     onDeleteStaging: (String) -> Unit = onDeleteMemory,
     onShowMessage: (String) -> Unit,
+    onSearchQueryChange: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    var searchQuery by remember { mutableStateOf("") }
     var showAddDialog by remember { mutableStateOf(false) }
     val context = LocalContext.current
 
-    val filtered = remember(uiState.memoryEntries, searchQuery) {
-        if (searchQuery.isBlank()) {
-            uiState.memoryEntries
-        } else {
-            val q = searchQuery.trim().lowercase(Locale.ROOT)
-            uiState.memoryEntries.filter {
-                it.title.lowercase(Locale.ROOT).contains(q) ||
-                    it.content.lowercase(Locale.ROOT).contains(q) ||
-                    it.source.lowercase(Locale.ROOT).contains(q)
-            }
-        }
-    }
+    val searchQuery = uiState.searchQuery
+    val displayed = uiState.displayedEntries
 
     Column(
         modifier = modifier
@@ -287,14 +277,28 @@ fun MemoryScreen(
         ) {
             OutlinedTextField(
                 value = searchQuery,
-                onValueChange = { searchQuery = it },
-                placeholder = { Text("Поиск в памяти...", color = TextMuted) },
+                onValueChange = onSearchQueryChange,
+                placeholder = { Text("Поиск в памяти (включая STAGING)...", color = TextMuted) },
                 leadingIcon = {
                     Icon(
                         imageVector = Icons.Default.Search,
                         contentDescription = null,
                         tint = CyanElectric
                     )
+                },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(
+                            onClick = { onSearchQueryChange("") },
+                            modifier = Modifier.testTag("memory_search_clear_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Очистить поиск",
+                                tint = TextSecondary
+                            )
+                        }
+                    }
                 },
                 singleLine = true,
                 colors = OutlinedTextFieldDefaults.colors(
@@ -329,9 +333,39 @@ fun MemoryScreen(
             }
         }
 
+        if (searchQuery.isNotBlank()) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Найдено: ${displayed.size} (учтены STAGING)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary
+                )
+                val engineLabel = if (uiState.searchUsedFts5) "FTS5 + BM25" else "Fallback"
+                val engineColor = if (uiState.searchUsedFts5) EmeraldOk else GoldAmber
+                Text(
+                    text = engineLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = engineColor,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(engineColor.copy(alpha = 0.14f))
+                        .border(0.6.dp, engineColor.copy(alpha = 0.55f), RoundedCornerShape(4.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                        .testTag("memory_search_engine_badge")
+                )
+            }
+        }
+
         Spacer(modifier = Modifier.height(10.dp))
 
-        if (filtered.isEmpty()) {
+        if (displayed.isEmpty()) {
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = ObsidianSurface,
@@ -368,7 +402,7 @@ fun MemoryScreen(
                 contentPadding = PaddingValues(bottom = 12.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                items(filtered, key = { it.id }) { entry ->
+                items(displayed, key = { it.id }) { entry ->
                     MemoryEntryCard(
                         entry = entry,
                         onCopy = {

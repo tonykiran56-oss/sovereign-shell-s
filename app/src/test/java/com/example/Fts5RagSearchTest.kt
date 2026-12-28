@@ -363,4 +363,94 @@ class Fts5RagSearchTest {
         assertFalse("Default help must not mention llama.cpp", combined.contains("llama.cpp"))
         assertFalse("Default help must not mention GGUF", combined.contains("gguf"))
     }
+
+    @Test
+    fun `searchEntries includes staging for UI while ranking verified higher and keeping RAG isolated`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbFile = context.getDatabasePath(MemoryDatabaseHelper.DB_NAME)
+        if (dbFile.exists()) dbFile.delete()
+        val helper = MemoryDatabaseHelper(context)
+        try {
+            val now = System.currentTimeMillis()
+            helper.upsertEntry(
+                MemoryEntry(
+                    id = "v_solar",
+                    title = "Заметка о батарее",
+                    content = "Аккумулятор калибруется перед замером производительности.",
+                    source = "note",
+                    timestamp = now - 5_000,
+                    updatedAt = now - 5_000,
+                    status = MemoryEntry.STATUS_VERIFIED,
+                    confidence = MemoryEntry.DEFAULT_VERIFIED_CONFIDENCE
+                )
+            )
+            helper.upsertEntry(
+                MemoryEntry(
+                    id = "s_solar",
+                    title = "Заметка о батарее",
+                    content = "Аккумулятор калибруется перед замером производительности.",
+                    source = MemoryEntry.SOURCE_AFTERTHOUGHT,
+                    timestamp = now,
+                    updatedAt = now,
+                    status = MemoryEntry.STATUS_STAGING,
+                    confidence = MemoryEntry.DEFAULT_STAGING_CONFIDENCE,
+                    expiresAt = now + MemoryEntry.STAGING_TTL_MS
+                )
+            )
+            helper.upsertEntry(
+                MemoryEntry(
+                    id = "s_unique",
+                    title = "Уникальный черновик",
+                    content = "Редкоесловочерновик для проверки поиска по карантину.",
+                    source = MemoryEntry.SOURCE_AFTERTHOUGHT,
+                    timestamp = now,
+                    updatedAt = now,
+                    status = MemoryEntry.STATUS_STAGING,
+                    confidence = MemoryEntry.DEFAULT_STAGING_CONFIDENCE,
+                    expiresAt = now + MemoryEntry.STAGING_TTL_MS
+                )
+            )
+
+            val uiSearch = helper.searchEntries("батарее аккумулятор", includeStaging = true)
+            assertEquals("v_solar", uiSearch.entries.first().id)
+            assertTrue("UI search with includeStaging=true must include STAGING", uiSearch.entries.any { it.id == "s_solar" })
+            if (helper.isFts5Ready()) {
+                assertTrue("Expected FTS5 path when available", uiSearch.usedFts5)
+            }
+
+            val stagingOnlyHit = helper.searchEntries("редкоесловочерновик", includeStaging = true)
+            assertTrue("UI search must find unique STAGING entry", stagingOnlyHit.entries.any { it.id == "s_unique" })
+
+            val verifiedOnlySearch = helper.searchEntries("редкоесловочерновик", includeStaging = false)
+            assertTrue("Search with includeStaging=false must exclude STAGING", verifiedOnlySearch.entries.isEmpty())
+
+            val ragSearch = helper.searchRagContext("редкоесловочерновик", maxUserFacts = 5, maxReadmeChunks = 0)
+            assertFalse("RAG context must continue to exclude STAGING", ragSearch.any { it.id == "s_unique" })
+        } finally {
+            helper.close()
+        }
+    }
+
+    @Test
+    fun `searchEntries handles short substring queries cleanly`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbFile = context.getDatabasePath(MemoryDatabaseHelper.DB_NAME)
+        if (dbFile.exists()) dbFile.delete()
+        val helper = MemoryDatabaseHelper(context)
+        try {
+            helper.upsertEntry(
+                MemoryEntry(
+                    id = "id_short",
+                    title = "AI",
+                    content = "Проверка короткого запроса",
+                    source = "note",
+                    status = MemoryEntry.STATUS_VERIFIED
+                )
+            )
+            val result = helper.searchEntries("ai", includeStaging = true)
+            assertTrue(result.entries.any { it.id == "id_short" })
+        } finally {
+            helper.close()
+        }
+    }
 }
