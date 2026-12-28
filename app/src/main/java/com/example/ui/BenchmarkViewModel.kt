@@ -2,6 +2,7 @@ package com.example.ui
 
 import android.app.Application
 import android.content.Context
+import android.content.Intent
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
@@ -24,10 +25,12 @@ import com.example.audio.VoiceSessionController
 import com.example.data.MemoryDatabaseHelper
 import com.example.data.ModelCatalog
 import com.example.data.ModelManager
+import com.example.data.ModelsFolderScanner
 import com.example.data.TransferEvent
 import com.example.engine.EngineLoadException
 import com.example.engine.LiteRtEngine
 import com.example.engine.LlmEngine
+import com.example.model.BackendPolicy
 import com.example.model.BenchmarkMetrics
 import com.example.model.BenchmarkReportFormatter
 import com.example.model.ChatMode
@@ -35,10 +38,13 @@ import com.example.model.ComputeBackend
 import com.example.model.DeviceInfo
 import com.example.model.DownloadProgressState
 import com.example.model.EngineState
+import com.example.model.FolderModelEntry
 import com.example.model.LocalModelInfo
 import com.example.model.MemoryEntry
 import com.example.model.ModelSpec
 import com.example.model.ModelTransferState
+import com.example.model.ModelsFolderState
+import com.example.model.ModelVerificationStatus
 import com.example.model.SttEngine
 import com.example.nativebridge.VoskSttEngine
 import com.example.storage.VoskModelManager
@@ -64,6 +70,9 @@ data class BenchmarkUiState(
   val availableStorageBytes: Long = 0L,
   val transferState: ModelTransferState = ModelTransferState.Idle,
   val selectedBackend: ComputeBackend = ComputeBackend.CPU,
+  val allowedBackends: List<ComputeBackend> = listOf(ComputeBackend.CPU),
+  val backendRestrictionNote: String? = null,
+  val folderState: ModelsFolderState = ModelsFolderState(),
   val engineState: EngineState = EngineState.Unloaded,
   val promptText: String = "",
   val responseText: String = "",
@@ -119,6 +128,18 @@ class BenchmarkViewModel(
   private val initialAssignments = readInitialModeAssignments()
   private val initialSpec = resolveModelSpec(initialMode, initialAssignments)
   private val initialLocalModels = inspectAllModels()
+  private val initialLocalModel = initialLocalModels[initialSpec.id] ?: LocalModelInfo(
+    fileName = initialSpec.fileName,
+    sizeBytes = initialSpec.expectedSizeBytes,
+  )
+  private val initialAllowedBackends = BackendPolicy.allowedBackends(initialSpec, initialLocalModel)
+  private val initialRestrictionNote = BackendPolicy.restrictionReason(initialSpec, initialLocalModel)
+  private val initialBackendResolution = resolveInitialBackend(
+    spec = initialSpec,
+    localModel = initialLocalModel,
+    allowedBackends = initialAllowedBackends,
+  )
+  private val savedFolderUriString = modePrefs.getString(KEY_MODELS_FOLDER_URI, null)
 
   private val _uiState = MutableStateFlow(
     BenchmarkUiState(
@@ -126,14 +147,21 @@ class BenchmarkViewModel(
       activeMode = initialMode,
       modeModelAssignments = initialAssignments,
       modelSpec = initialSpec,
-      localModel = initialLocalModels[initialSpec.id] ?: LocalModelInfo(
-        fileName = initialSpec.fileName,
-        sizeBytes = initialSpec.expectedSizeBytes,
-      ),
+      localModel = initialLocalModel,
       localModelsById = initialLocalModels,
       availableStorageBytes = activeModelManager(initialSpec.id).getAvailableStorageBytes(),
+      selectedBackend = initialBackendResolution.first,
+      allowedBackends = initialAllowedBackends,
+      backendRestrictionNote = initialRestrictionNote,
+      folderState = ModelsFolderState(
+        folderUriString = savedFolderUriString,
+        folderDisplayName = savedFolderUriString?.let {
+          runCatching { ModelsFolderScanner.getFolderDisplayName(application.applicationContext, Uri.parse(it)) }.getOrNull()
+        },
+      ),
       ttsState = ttsManager.state.value,
       sttState = readInitialSttState(application),
+      transientMessage = initialBackendResolution.second,
     ),
   )
   val uiState: StateFlow<BenchmarkUiState> = _uiState.asStateFlow()
@@ -171,6 +199,31 @@ class BenchmarkViewModel(
     }
     viewModelScope.launch {
       refreshVoskStateAndPreload()
+    }
+    if (!savedFolderUriString.isNullOrBlank()) {
+      viewModelScope.launch {
+        restoreSavedModelsFolder(savedFolderUriString)
+      }
+    }
+  }
+
+  private fun resolveInitialBackend(
+    spec: ModelSpec,
+    localModel: LocalModelInfo,
+    allowedBackends: List<ComputeBackend>,
+  ): Pair<ComputeBackend, String?> {
+    val savedName = modePrefs.getString(KEY_SELECTED_BACKEND, ComputeBackend.CPU.name)
+    val saved = runCatching { ComputeBackend.valueOf(savedName.orEmpty()) }.getOrDefault(ComputeBackend.CPU)
+    return if (saved in allowedBackends) {
+      saved to null
+    } else {
+      modePrefs.edit().putString(KEY_SELECTED_BACKEND, ComputeBackend.CPU.name).apply()
+      val notice = if (saved == ComputeBackend.GPU) {
+        BackendPolicy.switchedFromGpuMessage(spec, localModel)
+      } else {
+        null
+      }
+      ComputeBackend.CPU to notice
     }
   }
 
@@ -261,6 +314,14 @@ class BenchmarkViewModel(
       fileName = targetSpec.fileName,
       sizeBytes = targetSpec.expectedSizeBytes,
     )
+    val allowed = BackendPolicy.allowedBackends(targetSpec, targetLocal)
+    val restrictionNote = BackendPolicy.restrictionReason(targetSpec, targetLocal)
+    val currentBackend = _uiState.value.selectedBackend
+    val switchedFromGpu = currentBackend == ComputeBackend.GPU && ComputeBackend.GPU !in allowed
+    val resolvedBackend = if (currentBackend in allowed) currentBackend else ComputeBackend.CPU
+    if (switchedFromGpu) {
+      modePrefs.edit().putString(KEY_SELECTED_BACKEND, ComputeBackend.CPU.name).apply()
+    }
     _uiState.update { state ->
       state.copy(
         activeMode = mode,
@@ -268,7 +329,15 @@ class BenchmarkViewModel(
         localModelsById = allLocal,
         localModel = targetLocal,
         availableStorageBytes = activeModelManager(targetSpec.id).getAvailableStorageBytes(),
+        selectedBackend = resolvedBackend,
+        allowedBackends = allowed,
+        backendRestrictionNote = restrictionNote,
         lastErrorText = null,
+        transientMessage = if (switchedFromGpu) {
+          BackendPolicy.switchedFromGpuMessage(targetSpec, targetLocal)
+        } else {
+          state.transientMessage
+        },
       )
     }
     syncEngineForSelectedModel(targetSpec, targetLocal)
@@ -293,6 +362,14 @@ class BenchmarkViewModel(
       fileName = targetSpec.fileName,
       sizeBytes = targetSpec.expectedSizeBytes,
     )
+    val allowed = BackendPolicy.allowedBackends(targetSpec, targetLocal)
+    val restrictionNote = BackendPolicy.restrictionReason(targetSpec, targetLocal)
+    val currentBackend = _uiState.value.selectedBackend
+    val switchedFromGpu = currentBackend == ComputeBackend.GPU && ComputeBackend.GPU !in allowed
+    val resolvedBackend = if (currentBackend in allowed) currentBackend else ComputeBackend.CPU
+    if (switchedFromGpu) {
+      modePrefs.edit().putString(KEY_SELECTED_BACKEND, ComputeBackend.CPU.name).apply()
+    }
     _uiState.update { state ->
       state.copy(
         modeModelAssignments = updatedAssignments,
@@ -300,7 +377,15 @@ class BenchmarkViewModel(
         localModelsById = allLocal,
         localModel = targetLocal,
         availableStorageBytes = activeModelManager(targetSpec.id).getAvailableStorageBytes(),
+        selectedBackend = resolvedBackend,
+        allowedBackends = allowed,
+        backendRestrictionNote = restrictionNote,
         lastErrorText = null,
+        transientMessage = if (switchedFromGpu) {
+          BackendPolicy.switchedFromGpuMessage(targetSpec, targetLocal)
+        } else {
+          state.transientMessage
+        },
       )
     }
     syncEngineForSelectedModel(targetSpec, targetLocal)
@@ -444,7 +529,157 @@ class BenchmarkViewModel(
     }
   }
 
+  fun onModelsFolderSelected(treeUri: Uri) {
+    val app = getApplication<Application>()
+    val permissionResult = runCatching {
+      app.contentResolver.takePersistableUriPermission(
+        treeUri,
+        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+      )
+    }
+    val persisted = permissionResult.isSuccess || ModelsFolderScanner.hasPersistedReadPermission(app, treeUri)
+    val uriString = treeUri.toString()
+    if (persisted) {
+      modePrefs.edit().putString(KEY_MODELS_FOLDER_URI, uriString).apply()
+    }
+    val folderName = ModelsFolderScanner.getFolderDisplayName(app, treeUri)
+    _uiState.update { state ->
+      state.copy(
+        folderState = state.folderState.copy(
+          folderUriString = uriString,
+          folderDisplayName = folderName,
+          isScanning = true,
+          errorMessage = null,
+        ),
+        transientMessage = if (!persisted) {
+          "Папка открыта, но система не разрешила сохранить доступ между запусками."
+        } else {
+          state.transientMessage
+        },
+      )
+    }
+    viewModelScope.launch {
+      performFolderScan(treeUri, folderName)
+    }
+  }
+
+  fun refreshModelsFolder() {
+    val uriString = _uiState.value.folderState.folderUriString ?: return
+    val uri = Uri.parse(uriString)
+    viewModelScope.launch {
+      restoreSavedModelsFolder(uriString, explicitRefresh = true)
+    }
+  }
+
+  private suspend fun restoreSavedModelsFolder(uriString: String, explicitRefresh: Boolean = false) {
+    val app = getApplication<Application>()
+    val uri = Uri.parse(uriString)
+    if (!ModelsFolderScanner.hasPersistedReadPermission(app, uri)) {
+      _uiState.update { state ->
+        state.copy(
+          folderState = state.folderState.copy(
+            folderUriString = uriString,
+            isScanning = false,
+            files = emptyList(),
+            errorMessage = app.getString(R.string.folder_access_lost),
+          ),
+          transientMessage = if (explicitRefresh) app.getString(R.string.folder_access_lost) else state.transientMessage,
+        )
+      }
+      return
+    }
+    val folderName = ModelsFolderScanner.getFolderDisplayName(app, uri)
+    _uiState.update { state ->
+      state.copy(
+        folderState = state.folderState.copy(
+          folderUriString = uriString,
+          folderDisplayName = folderName,
+          isScanning = true,
+          errorMessage = null,
+        ),
+      )
+    }
+    performFolderScan(uri, folderName)
+  }
+
+  private suspend fun performFolderScan(treeUri: Uri, folderName: String) {
+    val app = getApplication<Application>()
+    val installedModels = withContext(Dispatchers.IO) { inspectAllModels().values }
+    val scanResult = withContext(Dispatchers.IO) {
+      ModelsFolderScanner.scanFolder(
+        context = app,
+        treeUri = treeUri,
+        installedModels = installedModels,
+        catalog = modelCatalog,
+      )
+    }
+    scanResult
+      .onSuccess { files ->
+        _uiState.update { state ->
+          state.copy(
+            folderState = state.folderState.copy(
+              folderUriString = treeUri.toString(),
+              folderDisplayName = folderName,
+              isScanning = false,
+              files = files,
+              errorMessage = null,
+            ),
+          )
+        }
+      }
+      .onFailure { err ->
+        val msg = err.message?.takeIf { it.isNotBlank() } ?: app.getString(R.string.folder_access_lost)
+        _uiState.update { state ->
+          state.copy(
+            folderState = state.folderState.copy(
+              folderUriString = treeUri.toString(),
+              folderDisplayName = folderName,
+              isScanning = false,
+              files = emptyList(),
+              errorMessage = msg,
+            ),
+          )
+        }
+      }
+  }
+
   fun importModel(uri: Uri) {
+    importFromUri(uri = uri, knownDisplayName = null, knownSizeBytes = -1L)
+  }
+
+  fun importFolderModel(entry: FolderModelEntry) {
+    importFromUri(
+      uri = Uri.parse(entry.uriString),
+      knownDisplayName = entry.displayName,
+      knownSizeBytes = entry.sizeBytes,
+    )
+  }
+
+  fun cancelTransfer() {
+    val activeJob = transferJob ?: return
+    transferJob = null
+    activeJob.cancel()
+    val spec = _uiState.value.modelSpec
+    val manager = activeModelManager(spec.id)
+    val allLocal = inspectAllModels()
+    val msg = getApplication<Application>().getString(R.string.msg_import_cancelled)
+    _uiState.update { state ->
+      state.copy(
+        localModelsById = allLocal,
+        localModel = allLocal[state.modelSpec.id] ?: manager.inspectLocalModel(),
+        availableStorageBytes = manager.getAvailableStorageBytes(),
+        transferState = ModelTransferState.Idle,
+        folderState = state.folderState.copy(activeImportUriString = null),
+        transientMessage = msg,
+      )
+    }
+  }
+
+  private fun importFromUri(
+    uri: Uri,
+    knownDisplayName: String?,
+    knownSizeBytes: Long,
+  ) {
     if (transferJob?.isActive == true) {
       _uiState.update { it.copy(transientMessage = "Дождитесь завершения текущей операции с файлом.") }
       return
@@ -452,44 +687,96 @@ class BenchmarkViewModel(
     val spec = _uiState.value.modelSpec
     val manager = activeModelManager(spec.id)
 
+    _uiState.update { state ->
+      state.copy(
+        folderState = state.folderState.copy(activeImportUriString = uri.toString()),
+      )
+    }
+
     transferJob = viewModelScope.launch {
-      if (_uiState.value.isEngineLoaded || _uiState.value.isGenerating) {
-        stopGenerationAndWait()
-        llmEngine.close()
-        _uiState.update {
-          it.copy(
-            engineState = EngineState.Unloaded,
-            loadedModelId = null,
-            metrics = it.metrics.copy(actualBackend = null, engineLoadMs = null),
+      try {
+        if (_uiState.value.isEngineLoaded || _uiState.value.isGenerating) {
+          stopGenerationAndWait()
+          llmEngine.close()
+          _uiState.update {
+            it.copy(
+              engineState = EngineState.Unloaded,
+              loadedModelId = null,
+              metrics = it.metrics.copy(actualBackend = null, engineLoadMs = null),
+            )
+          }
+        }
+
+        manager.importModelFromUri(
+          uri = uri,
+          catalogSpecs = modelCatalog,
+          knownDisplayName = knownDisplayName,
+          knownSizeBytes = knownSizeBytes,
+        ).collect { event ->
+          when (event) {
+            is TransferEvent.StateChanged -> {
+              _uiState.update { state ->
+                val err = (event.state as? ModelTransferState.Error)?.message ?: state.lastErrorText
+                state.copy(
+                  transferState = event.state,
+                  availableStorageBytes = manager.getAvailableStorageBytes(),
+                  lastErrorText = if (event.state is ModelTransferState.Importing) null else err,
+                )
+              }
+            }
+            is TransferEvent.Completed -> {
+              val allLocal = inspectAllModels()
+              val activeSpec = _uiState.value.modelSpec
+              val updatedActiveLocal = allLocal[activeSpec.id] ?: event.info
+              val allowed = BackendPolicy.allowedBackends(activeSpec, updatedActiveLocal)
+              val restrictionNote = BackendPolicy.restrictionReason(activeSpec, updatedActiveLocal)
+              val currentBackend = _uiState.value.selectedBackend
+              val switchedFromGpu = currentBackend == ComputeBackend.GPU && ComputeBackend.GPU !in allowed
+              val resolvedBackend = if (currentBackend in allowed) currentBackend else ComputeBackend.CPU
+              if (switchedFromGpu) {
+                modePrefs.edit().putString(KEY_SELECTED_BACKEND, ComputeBackend.CPU.name).apply()
+              }
+              val message = when {
+                event.matchedSpecId != null ->
+                  "Проверена и импортирована: ${event.info.fileName}"
+                switchedFromGpu ->
+                  BackendPolicy.switchedFromGpuMessage(activeSpec, updatedActiveLocal)
+                else ->
+                  "Модель не из каталога (${event.info.fileName}): доступен только CPU."
+              }
+              _uiState.update { state ->
+                state.copy(
+                  localModelsById = allLocal,
+                  localModel = updatedActiveLocal,
+                  selectedBackend = resolvedBackend,
+                  allowedBackends = allowed,
+                  backendRestrictionNote = restrictionNote,
+                  transferState = ModelTransferState.Idle,
+                  availableStorageBytes = manager.getAvailableStorageBytes(),
+                  folderState = state.folderState.copy(activeImportUriString = null),
+                  lastErrorText = null,
+                  transientMessage = message,
+                )
+              }
+              val savedFolder = _uiState.value.folderState.folderUriString
+              if (!savedFolder.isNullOrBlank()) {
+                restoreSavedModelsFolder(savedFolder)
+              }
+            }
+          }
+        }
+      } catch (ce: CancellationException) {
+        _uiState.update { state ->
+          state.copy(
+            transferState = ModelTransferState.Idle,
+            folderState = state.folderState.copy(activeImportUriString = null),
           )
         }
-      }
-
-      manager.importModelFromUri(uri).collect { event ->
-        when (event) {
-          is TransferEvent.StateChanged -> {
-            _uiState.update { state ->
-              val err = (event.state as? ModelTransferState.Error)?.message ?: state.lastErrorText
-              state.copy(
-                transferState = event.state,
-                availableStorageBytes = manager.getAvailableStorageBytes(),
-                lastErrorText = if (event.state is ModelTransferState.Importing) null else err,
-              )
-            }
-          }
-          is TransferEvent.Completed -> {
-            val allLocal = inspectAllModels()
-            _uiState.update { state ->
-              state.copy(
-                localModelsById = allLocal,
-                localModel = if (state.modelSpec.id == spec.id) event.info else state.localModel,
-                transferState = ModelTransferState.Idle,
-                availableStorageBytes = manager.getAvailableStorageBytes(),
-                lastErrorText = null,
-                transientMessage = "Импортировано: ${event.info.fileName}",
-              )
-            }
-          }
+        throw ce
+      } finally {
+        transferJob = null
+        _uiState.update { state ->
+          state.copy(folderState = state.folderState.copy(activeImportUriString = null))
         }
       }
     }
@@ -508,10 +795,15 @@ class BenchmarkViewModel(
       manager.deleteActiveModel()
       manager.deletePartialFile()
       val allLocal = inspectAllModels()
+      val updatedLocal = allLocal[spec.id] ?: manager.inspectLocalModel()
+      val allowed = BackendPolicy.allowedBackends(spec, updatedLocal)
+      val restrictionNote = BackendPolicy.restrictionReason(spec, updatedLocal)
       _uiState.update { state ->
         state.copy(
           localModelsById = allLocal,
-          localModel = allLocal[state.modelSpec.id] ?: manager.inspectLocalModel(),
+          localModel = updatedLocal,
+          allowedBackends = allowed,
+          backendRestrictionNote = restrictionNote,
           availableStorageBytes = manager.getAvailableStorageBytes(),
           transferState = ModelTransferState.Idle,
           engineState = EngineState.Unloaded,
@@ -521,6 +813,10 @@ class BenchmarkViewModel(
           lastErrorText = null,
           transientMessage = "Файл модели удалён",
         )
+      }
+      val savedFolder = _uiState.value.folderState.folderUriString
+      if (!savedFolder.isNullOrBlank()) {
+        restoreSavedModelsFolder(savedFolder)
       }
     }
   }
@@ -543,6 +839,13 @@ class BenchmarkViewModel(
   }
 
   fun selectBackend(backend: ComputeBackend) {
+    val allowed = BackendPolicy.allowedBackends(_uiState.value.modelSpec, _uiState.value.localModel)
+    if (backend !in allowed) {
+      val reason = BackendPolicy.restrictionReason(_uiState.value.modelSpec, _uiState.value.localModel)
+        ?: "Выбранный бэкенд недоступен для этой модели."
+      _uiState.update { it.copy(transientMessage = reason) }
+      return
+    }
     if (_uiState.value.selectedBackend == backend && _uiState.value.engineState !is EngineState.Error) {
       return
     }
@@ -550,6 +853,7 @@ class BenchmarkViewModel(
       _uiState.update { it.copy(transientMessage = "Сначала остановите генерацию.") }
       return
     }
+    modePrefs.edit().putString(KEY_SELECTED_BACKEND, backend.name).apply()
     viewModelScope.launch {
       if (llmEngine.isInitialized && llmEngine.activeBackend != backend) {
         llmEngine.close()
@@ -590,23 +894,40 @@ class BenchmarkViewModel(
       return
     }
 
+    val allowed = BackendPolicy.allowedBackends(targetSpec, localInfo)
+    val effectiveBackend = if (targetBackend in allowed) {
+      targetBackend
+    } else {
+      modePrefs.edit().putString(KEY_SELECTED_BACKEND, ComputeBackend.CPU.name).apply()
+      val msg = BackendPolicy.switchedFromGpuMessage(targetSpec, localInfo)
+      _uiState.update { state ->
+        state.copy(
+          selectedBackend = ComputeBackend.CPU,
+          allowedBackends = allowed,
+          backendRestrictionNote = BackendPolicy.restrictionReason(targetSpec, localInfo),
+          transientMessage = msg,
+        )
+      }
+      ComputeBackend.CPU
+    }
+
     engineLoadJob = viewModelScope.launch {
       stopGenerationAndWait()
       _uiState.update {
         it.copy(
-          selectedBackend = targetBackend,
-          engineState = EngineState.Loading(targetBackend),
+          selectedBackend = effectiveBackend,
+          engineState = EngineState.Loading(effectiveBackend),
           loadedModelId = null,
           lastErrorText = null,
         )
       }
 
       try {
-        val loadDurationMs = llmEngine.load(modelPath = modelPath, backend = targetBackend)
-        val actualBackendLabel = llmEngine.activeBackend?.label ?: targetBackend.label
+        val loadDurationMs = llmEngine.load(modelPath = modelPath, backend = effectiveBackend)
+        val actualBackendLabel = llmEngine.activeBackend?.label ?: effectiveBackend.label
         _uiState.update { state ->
           state.copy(
-            engineState = EngineState.Ready(targetBackend, loadDurationMs),
+            engineState = EngineState.Ready(effectiveBackend, loadDurationMs),
             loadedModelId = targetSpec.id,
             metrics = state.metrics.copy(
               engineLoadMs = loadDurationMs,
@@ -640,9 +961,9 @@ class BenchmarkViewModel(
         _uiState.update { state ->
           state.copy(
             engineState = EngineState.Error(
-              backend = targetBackend,
-              message = "Ошибка загрузки ${targetBackend.label}: $msg",
-              offerCpuSwitch = targetBackend == ComputeBackend.GPU,
+              backend = effectiveBackend,
+              message = "Ошибка загрузки ${effectiveBackend.label}: $msg",
+              offerCpuSwitch = effectiveBackend == ComputeBackend.GPU,
             ),
             loadedModelId = null,
             metrics = state.metrics.copy(
@@ -1387,6 +1708,8 @@ class BenchmarkViewModel(
   companion object {
     private const val MODE_PREFS_NAME = "sovereign_shell_s_mode_prefs"
     private const val KEY_ACTIVE_MODE = "active_chat_mode"
+    private const val KEY_SELECTED_BACKEND = "selected_backend"
+    private const val KEY_MODELS_FOLDER_URI = "models_folder_uri"
     private const val STT_PREFS_NAME = "sovereign_shell_s_stt_prefs"
     private const val KEY_STT_ENGINE = "stt_engine"
     private const val KEY_VOSK_SHA256 = "vosk_verified_sha256"

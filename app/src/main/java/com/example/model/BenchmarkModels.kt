@@ -10,6 +10,7 @@ data class ModelSpec(
   val expectedSizeBytes: Long,
   val expectedSha256: String,
   val license: String,
+  val supportedBackends: List<ComputeBackend> = listOf(ComputeBackend.CPU, ComputeBackend.GPU),
 ) {
   companion object {
     val GEMMA_4_E2B_IT = ModelSpec(
@@ -20,6 +21,7 @@ data class ModelSpec(
       expectedSizeBytes = 2_588_147_712L,
       expectedSha256 = "181938105e0eefd105961417e8da75903eacda102c4fce9ce90f50b97139a63c",
       license = "Apache-2.0",
+      supportedBackends = listOf(ComputeBackend.CPU, ComputeBackend.GPU),
     )
 
     val QWEN_3_5_0_8B = ModelSpec(
@@ -30,6 +32,7 @@ data class ModelSpec(
       expectedSizeBytes = 486_539_264L,
       expectedSha256 = "61c65dbcaa86461184df1b60a82941c5d3e65fb535411d1b2192ccf222e98b35",
       license = "Apache-2.0",
+      supportedBackends = listOf(ComputeBackend.CPU),
     )
 
     val DEFAULT_CATALOG: List<ModelSpec> = listOf(GEMMA_4_E2B_IT, QWEN_3_5_0_8B)
@@ -103,6 +106,65 @@ data class LocalModelInfo(
   val verificationStatus: ModelVerificationStatus = ModelVerificationStatus.MISSING,
   val isImported: Boolean = false,
 )
+
+data class FolderModelEntry(
+  val uriString: String,
+  val displayName: String,
+  val sizeBytes: Long,
+  val isInstalled: Boolean,
+  val matchedCatalogName: String? = null,
+)
+
+data class ModelsFolderState(
+  val folderUriString: String? = null,
+  val folderDisplayName: String? = null,
+  val isScanning: Boolean = false,
+  val files: List<FolderModelEntry> = emptyList(),
+  val errorMessage: String? = null,
+  val activeImportUriString: String? = null,
+)
+
+object BackendPolicy {
+  fun isCustomUnverifiedModel(localModel: LocalModelInfo): Boolean {
+    return !localModel.absolutePath.isNullOrBlank() &&
+      localModel.verificationStatus == ModelVerificationStatus.CUSTOM_HASH_COMPUTED
+  }
+
+  fun allowedBackends(
+    spec: ModelSpec,
+    localModel: LocalModelInfo,
+  ): List<ComputeBackend> {
+    if (isCustomUnverifiedModel(localModel)) {
+      return listOf(ComputeBackend.CPU)
+    }
+    val supported = spec.supportedBackends.distinct()
+    return if (supported.isNotEmpty()) supported else listOf(ComputeBackend.CPU)
+  }
+
+  fun restrictionReason(
+    spec: ModelSpec,
+    localModel: LocalModelInfo,
+  ): String? {
+    return when {
+      isCustomUnverifiedModel(localModel) ->
+        "Модель не из каталога: доступен только CPU."
+      ComputeBackend.GPU !in spec.supportedBackends ->
+        "Для ${spec.displayName} доступен только CPU."
+      else -> null
+    }
+  }
+
+  fun switchedFromGpuMessage(
+    spec: ModelSpec,
+    localModel: LocalModelInfo,
+  ): String {
+    return if (isCustomUnverifiedModel(localModel)) {
+      "Модель не из каталога: доступен только CPU — переключено с GPU на CPU."
+    } else {
+      "Для ${spec.displayName} доступен только CPU — переключено с GPU на CPU."
+    }
+  }
+}
 
 sealed interface ModelTransferState {
   data object Idle : ModelTransferState

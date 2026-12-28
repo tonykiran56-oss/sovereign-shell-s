@@ -1,6 +1,7 @@
 package com.example.data
 
 import android.content.Context
+import com.example.model.ComputeBackend
 import com.example.model.ModelSpec
 import org.json.JSONObject
 
@@ -44,6 +45,20 @@ object ModelCatalog {
             ) {
                 continue
             }
+            val backendsArray = obj.optJSONArray("supportedBackends")
+            val supportedBackends = if (backendsArray != null) {
+                buildList {
+                    for (j in 0 until backendsArray.length()) {
+                        val rawName = backendsArray.optString(j, "").trim().uppercase()
+                        val parsed = runCatching { ComputeBackend.valueOf(rawName) }.getOrNull()
+                        if (parsed != null && parsed !in this) {
+                            add(parsed)
+                        }
+                    }
+                }.ifEmpty { listOf(ComputeBackend.CPU) }
+            } else {
+                listOf(ComputeBackend.CPU, ComputeBackend.GPU)
+            }
             result += ModelSpec(
                 id = id,
                 displayName = displayName,
@@ -52,6 +67,7 @@ object ModelCatalog {
                 expectedSizeBytes = expectedSizeBytes,
                 expectedSha256 = expectedSha256,
                 license = license,
+                supportedBackends = supportedBackends,
             )
         }
         return result

@@ -58,6 +58,7 @@ fun ModelSectionCard(
   onImportClick: () -> Unit,
   onDeleteModel: () -> Unit,
   onDeletePartial: () -> Unit,
+  onCancelImport: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val semantic = SovereignTheme.semanticColors
@@ -163,6 +164,7 @@ fun ModelSectionCard(
         TransferStatusBlock(
           transferState = transferState,
           onRetryDownload = { onStartOrResumeDownload(true) },
+          onCancelImport = onCancelImport,
         )
       }
 
@@ -296,9 +298,9 @@ private fun ModelStatusRow(
       label = stringResource(R.string.model_sha_verified),
     )
     ModelVerificationStatus.CUSTOM_HASH_COMPUTED -> StatusStyle(
-      icon = Icons.Outlined.VerifiedUser,
-      tint = MaterialTheme.colorScheme.secondary,
-      container = MaterialTheme.colorScheme.secondaryContainer,
+      icon = Icons.Outlined.ErrorOutline,
+      tint = semantic.warning,
+      container = semantic.warningContainer,
       label = stringResource(R.string.model_sha_custom),
     )
     ModelVerificationStatus.PARTIAL -> StatusStyle(
@@ -374,6 +376,7 @@ private data class StatusStyle(
 private fun TransferStatusBlock(
   transferState: ModelTransferState,
   onRetryDownload: () -> Unit,
+  onCancelImport: () -> Unit,
 ) {
   Column(
     modifier = Modifier.fillMaxWidth(),
@@ -455,13 +458,35 @@ private fun TransferStatusBlock(
           )
         }
         Text(
-          text = stringResource(
-            R.string.msg_importing_progress,
-            ByteFormatter.formatBytes(transferState.copiedBytes),
-          ),
+          text = if (transferState.totalBytes > 0L) {
+            stringResource(
+              R.string.msg_importing_progress_total,
+              ByteFormatter.formatBytes(transferState.copiedBytes),
+              ByteFormatter.formatBytes(transferState.totalBytes),
+            )
+          } else {
+            stringResource(
+              R.string.msg_importing_progress,
+              ByteFormatter.formatBytes(transferState.copiedBytes),
+            )
+          },
           style = MaterialTheme.typography.labelSmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        OutlinedButton(
+          onClick = onCancelImport,
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .testTag("cancel_import_button"),
+          shape = MaterialTheme.shapes.medium,
+        ) {
+          Text(
+            text = stringResource(R.string.btn_cancel_import),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
       }
       is ModelTransferState.Paused -> {
         val fraction = if (transferState.totalBytes > 0L) {

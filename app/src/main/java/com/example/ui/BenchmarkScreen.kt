@@ -96,6 +96,7 @@ import com.example.ui.components.BackendSectionCard
 import com.example.ui.components.ChatModeSectionCard
 import com.example.ui.components.MetricsSectionCard
 import com.example.ui.components.ModelSectionCard
+import com.example.ui.components.ModelsFolderCard
 import com.example.ui.components.SttSectionCard
 import com.example.ui.components.TtsSectionCard
 import com.example.ui.theme.SovereignTheme
@@ -126,6 +127,14 @@ fun BenchmarkScreen(
   ) { uri ->
     if (uri != null) {
       viewModel.importModel(uri)
+    }
+  }
+
+  val folderPickerLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocumentTree(),
+  ) { uri ->
+    if (uri != null) {
+      viewModel.onModelsFolderSelected(uri)
     }
   }
 
@@ -380,6 +389,17 @@ fun BenchmarkScreen(
           onImportClick = { documentPickerLauncher.launch(arrayOf("*/*")) },
           onDeleteModel = viewModel::deleteModelFile,
           onDeletePartial = viewModel::deletePartialFile,
+          onCancelImport = viewModel::cancelTransfer,
+        )
+
+        ModelsFolderCard(
+          folderState = uiState.folderState,
+          transferState = uiState.transferState,
+          isTransferring = uiState.isTransferring,
+          onChooseFolder = { folderPickerLauncher.launch(null) },
+          onRefreshFolder = viewModel::refreshModelsFolder,
+          onImportEntry = viewModel::importFolderModel,
+          onCancelImport = viewModel::cancelTransfer,
         )
 
         BackendSectionCard(
@@ -390,6 +410,8 @@ fun BenchmarkScreen(
           onLoadEngine = { viewModel.loadEngine() },
           onUnloadEngine = viewModel::unloadEngine,
           onSwitchToCpu = viewModel::switchToCpuAndLoad,
+          allowedBackends = uiState.allowedBackends,
+          restrictionNote = uiState.backendRestrictionNote,
         )
 
         Column(

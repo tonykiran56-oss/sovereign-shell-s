@@ -51,6 +51,8 @@ fun BackendSectionCard(
   onLoadEngine: () -> Unit,
   onUnloadEngine: () -> Unit,
   onSwitchToCpu: () -> Unit,
+  allowedBackends: List<ComputeBackend> = ComputeBackend.entries,
+  restrictionNote: String? = null,
   modifier: Modifier = Modifier,
 ) {
   val semantic = SovereignTheme.semanticColors
@@ -110,10 +112,11 @@ fun BackendSectionCard(
       ) {
         val entries = ComputeBackend.entries
         entries.forEachIndexed { index, backend ->
+          val backendAllowed = backend in allowedBackends
           SegmentedButton(
             selected = selectedBackend == backend,
             onClick = { onSelectBackend(backend) },
-            enabled = !isBusy,
+            enabled = !isBusy && backendAllowed,
             shape = SegmentedButtonDefaults.itemShape(index = index, count = entries.size),
             modifier = Modifier
               .height(48.dp)
@@ -130,6 +133,34 @@ fun BackendSectionCard(
               text = backend.label,
               style = MaterialTheme.typography.labelLarge,
               maxLines = 1,
+            )
+          }
+        }
+      }
+
+      if (!restrictionNote.isNullOrBlank()) {
+        Surface(
+          color = semantic.warningContainer,
+          shape = MaterialTheme.shapes.small,
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("backend_restriction_note"),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Outlined.ErrorOutline,
+              contentDescription = stringResource(R.string.cd_error_icon),
+              tint = semantic.warning,
+              modifier = Modifier.size(16.dp),
+            )
+            Text(
+              text = restrictionNote,
+              style = MaterialTheme.typography.bodySmall,
+              color = semantic.warning,
             )
           }
         }

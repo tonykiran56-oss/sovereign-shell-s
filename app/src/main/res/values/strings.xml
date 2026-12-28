@@ -19,8 +19,8 @@
     <string name="model_license_label">Лицензия: %1$s</string>
     <string name="model_size_label">Размер: %1$s</string>
     <string name="model_free_space_label">Свободно: %1$s</string>
-    <string name="model_sha_verified">SHA256 подтверждён</string>
-    <string name="model_sha_custom">Сторонний файл (SHA256 вычислен)</string>
+    <string name="model_sha_verified">Проверена (размер и SHA256 совпали с каталогом)</string>
+    <string name="model_sha_custom">Не из каталога: только CPU</string>
     <string name="model_sha_missing">Файл модели отсутствует</string>
     <string name="model_sha_partial">Недокачано: %1$s / %2$s</string>
     <string name="model_sha_mismatch">Ошибка SHA256</string>
@@ -48,6 +48,21 @@
     <string name="backend_hint_ready">Готов: %1$s (%2$s)</string>
     <string name="backend_hint_generating">Генерация на %1$s…</string>
     <string name="backend_hint_gpu_error">GPU не запустился. Автопереключение отключено.</string>
+    <string name="btn_choose_models_folder">Выбрать папку с моделями</string>
+    <string name="btn_change_models_folder">Сменить папку</string>
+    <string name="btn_refresh_folder">Обновить</string>
+    <string name="btn_import_file">Импортировать</string>
+    <string name="btn_cancel_import">Отменить импорт</string>
+    <string name="folder_section_title">Папка с моделями</string>
+    <string name="folder_not_selected_hint">Выберите папку с файлами .litertlm. Оригиналы не изменяются и не удаляются.</string>
+    <string name="folder_empty_hint">В выбранной папке нет файлов .litertlm.</string>
+    <string name="folder_item_installed">Установлена</string>
+    <string name="folder_item_not_installed">Не установлена</string>
+    <string name="folder_access_lost">Доступ к папке потерян. Выберите папку заново.</string>
+    <string name="folder_scanning">Сканирование папки…</string>
+    <string name="msg_import_cancelled">Импорт отменён. Временный файл удалён.</string>
+    <string name="msg_importing_progress_total">Копирование: %1$s / %2$s</string>
+    <string name="cd_folder_icon">Папка с моделями</string>
 
     <string name="section_metrics_title">Показатели</string>
     <string name="metric_engine_load">Загрузка движка</string>

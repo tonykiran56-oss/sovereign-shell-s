@@ -27,7 +27,10 @@ import kotlinx.coroutines.flow.flowOn
 
 sealed interface TransferEvent {
   data class StateChanged(val state: ModelTransferState) : TransferEvent
-  data class Completed(val info: LocalModelInfo) : TransferEvent
+  data class Completed(
+    val info: LocalModelInfo,
+    val matchedSpecId: String? = null,
+  ) : TransferEvent
 }
 
 object Sha256Calculator {
@@ -135,9 +138,11 @@ class ModelManager(
     if (!storedPath.isNullOrBlank()) {
       val activeFile = File(storedPath)
       if (activeFile.exists() && activeFile.isFile && activeFile.length() > 0L) {
+        val matchesCatalog =
+          activeFile.length() == spec.expectedSizeBytes &&
+            storedHash.equals(spec.expectedSha256, ignoreCase = true)
         val status = when {
-          storedHash.equals(spec.expectedSha256, ignoreCase = true) ->
-            ModelVerificationStatus.VERIFIED
+          matchesCatalog -> ModelVerificationStatus.VERIFIED
           !storedHash.isNullOrBlank() && storedImported ->
             ModelVerificationStatus.CUSTOM_HASH_COMPUTED
           !storedHash.isNullOrBlank() ->
@@ -158,11 +163,13 @@ class ModelManager(
 
     val target = officialModelFile
     if (target.exists() && target.isFile && target.length() > 0L) {
-      val status = when {
-        storedHash.equals(spec.expectedSha256, ignoreCase = true) ->
-          ModelVerificationStatus.VERIFIED
-        !storedHash.isNullOrBlank() -> ModelVerificationStatus.CUSTOM_HASH_COMPUTED
-        else -> ModelVerificationStatus.CUSTOM_HASH_COMPUTED
+      val matchesCatalog =
+        target.length() == spec.expectedSizeBytes &&
+          storedHash.equals(spec.expectedSha256, ignoreCase = true)
+      val status = if (matchesCatalog) {
+        ModelVerificationStatus.VERIFIED
+      } else {
+        ModelVerificationStatus.CUSTOM_HASH_COMPUTED
       }
       return LocalModelInfo(
         fileName = target.name,
@@ -423,26 +430,30 @@ class ModelManager(
     )
   }.flowOn(Dispatchers.IO)
 
-  fun importModelFromUri(uri: Uri): Flow<TransferEvent> = flow {
+  fun importModelFromUri(
+    uri: Uri,
+    catalogSpecs: List<ModelSpec> = listOf(spec),
+    knownDisplayName: String? = null,
+    knownSizeBytes: Long = -1L,
+  ): Flow<TransferEvent> = flow {
     emit(TransferEvent.StateChanged(ModelTransferState.CheckingSpace))
 
     val metadata = queryUriMetadata(uri)
-    val displayName = sanitizeFileName(metadata.first ?: spec.fileName)
-    val expectedSize = metadata.second
+    val rawName = knownDisplayName?.takeIf { it.isNotBlank() } ?: metadata.first ?: spec.fileName
+    val displayName = sanitizeFileName(rawName)
+    val expectedSize = if (knownSizeBytes > 0L) knownSizeBytes else metadata.second
 
-    if (expectedSize > 0L) {
-      val freeBytes = getAvailableStorageBytes()
-      val neededBytes = expectedSize + SPACE_MARGIN_BYTES
-      if (freeBytes < neededBytes) {
-        emit(
-          TransferEvent.StateChanged(
-            ModelTransferState.Error(
-              message = "Недостаточно места для импорта: нужно ${ByteFormatter.formatBytes(neededBytes)}, доступно ${ByteFormatter.formatBytes(freeBytes)}.",
-            ),
+    val freeBytes = getAvailableStorageBytes()
+    val neededBytes = if (expectedSize > 0L) expectedSize + SPACE_MARGIN_BYTES else SPACE_MARGIN_BYTES
+    if (freeBytes > 0L && freeBytes < neededBytes) {
+      emit(
+        TransferEvent.StateChanged(
+          ModelTransferState.Error(
+            message = "Недостаточно места для импорта: нужно ${ByteFormatter.formatBytes(neededBytes)}, доступно ${ByteFormatter.formatBytes(freeBytes)}.",
           ),
-        )
-        return@flow
-      }
+        ),
+      )
+      return@flow
     }
 
     val tempFile = File(modelsDir, "$displayName.import.tmp")
@@ -485,7 +496,13 @@ class ModelManager(
       }
 
       val actualHash = digest.digest().joinToString("") { "%02x".format(it) }
-      val target = File(modelsDir, displayName)
+      val matchedSpec = matchCatalogSpec(
+        sizeBytes = copied,
+        sha256 = actualHash,
+        catalog = catalogSpecs,
+      )
+      val targetFileName = matchedSpec?.fileName ?: displayName
+      val target = File(modelsDir, targetFileName)
       if (target.exists() && target.absolutePath != tempFile.absolutePath) {
         target.delete()
       }
@@ -494,13 +511,15 @@ class ModelManager(
         tempFile.delete()
       }
 
-      saveActiveModel(
+      val saveSpecId = matchedSpec?.id ?: spec.id
+      saveActiveModelForSpec(
+        specId = saveSpecId,
         path = target.absolutePath,
         sha256 = actualHash,
         imported = true,
       )
 
-      val status = if (actualHash.equals(spec.expectedSha256, ignoreCase = true)) {
+      val status = if (matchedSpec != null) {
         ModelVerificationStatus.VERIFIED
       } else {
         ModelVerificationStatus.CUSTOM_HASH_COMPUTED
@@ -508,7 +527,7 @@ class ModelManager(
 
       emit(
         TransferEvent.Completed(
-          LocalModelInfo(
+          info = LocalModelInfo(
             fileName = target.name,
             absolutePath = target.absolutePath,
             sizeBytes = target.length(),
@@ -517,6 +536,7 @@ class ModelManager(
             verificationStatus = status,
             isImported = true,
           ),
+          matchedSpecId = matchedSpec?.id,
         ),
       )
     } catch (ce: CancellationException) {
@@ -558,10 +578,19 @@ class ModelManager(
   }
 
   private fun saveActiveModel(path: String, sha256: String, imported: Boolean) {
+    saveActiveModelForSpec(spec.id, path, sha256, imported)
+  }
+
+  private fun saveActiveModelForSpec(
+    specId: String,
+    path: String,
+    sha256: String,
+    imported: Boolean,
+  ) {
     prefs.edit()
-      .putString(keyActivePath, path)
-      .putString(keyActiveSha256, sha256)
-      .putBoolean(keyActiveImported, imported)
+      .putString("model_${specId}_path", path)
+      .putString("model_${specId}_sha256", sha256)
+      .putBoolean("model_${specId}_imported", imported)
       .apply()
   }
 
@@ -657,5 +686,16 @@ class ModelManager(
     private const val READ_TIMEOUT_MS = 45_000
     private const val SPACE_MARGIN_BYTES = 64L * 1024L * 1024L
     private const val HTTP_RANGE_NOT_SATISFIABLE = 416
+
+    fun matchCatalogSpec(
+      sizeBytes: Long,
+      sha256: String,
+      catalog: List<ModelSpec>,
+    ): ModelSpec? {
+      return catalog.firstOrNull { candidate ->
+        sizeBytes == candidate.expectedSizeBytes &&
+          sha256.equals(candidate.expectedSha256, ignoreCase = true)
+      }
+    }
   }
 }
