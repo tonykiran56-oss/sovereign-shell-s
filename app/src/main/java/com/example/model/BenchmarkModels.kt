@@ -75,6 +75,7 @@ data class BenchmarkMetrics(
   val engineLoadMs: Long? = null,
   val timeToFirstTokenMs: Long? = null,
   val totalGenerationMs: Long? = null,
+  val promptCharCount: Int = 0,
   val responseCharCount: Int = 0,
   val actualBackend: String? = null,
   val wasStoppedByUser: Boolean = false,
@@ -146,6 +147,7 @@ object BenchmarkReportFormatter {
       appendLine("Загрузка движка: ${metrics.engineLoadMs?.let { "$it мс" } ?: "—"}")
       appendLine("Время до первого фрагмента: ${metrics.timeToFirstTokenMs?.let { "$it мс" } ?: "—"}")
       appendLine("Общее время ответа: ${metrics.totalGenerationMs?.let { "$it мс" } ?: "—"}")
+      appendLine("Длина всего запроса: ${metrics.promptCharCount} симв.")
       appendLine("Символов ответа: ${metrics.responseCharCount}")
       appendLine("Прервано кнопкой «Стоп»: ${if (metrics.wasStoppedByUser) "да" else "нет"}")
       appendLine("Ошибка: ${errorText?.takeIf { it.isNotBlank() } ?: "нет"}")

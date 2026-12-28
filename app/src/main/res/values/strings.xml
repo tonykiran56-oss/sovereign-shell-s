@@ -45,6 +45,8 @@
     <string name="metric_ttft">Первый фрагмент</string>
     <string name="metric_total_time">Общее время</string>
     <string name="metric_chars">Символов ответа</string>
+    <string name="metric_prompt_chars">Длина запроса</string>
+    <string name="toggle_rag_context">RAG (memory.db)</string>
     <string name="metric_backend">Фактический бэкенд</string>
     <string name="metric_empty">—</string>
 

@@ -7,6 +7,7 @@ import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
+import com.example.data.MemoryDatabaseHelper
 import com.example.data.ModelManager
 import com.example.data.TransferEvent
 import com.example.engine.EngineLoadException
@@ -21,12 +22,14 @@ import com.example.model.LocalModelInfo
 import com.example.model.ModelSpec
 import com.example.model.ModelTransferState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class BenchmarkUiState(
   val modelSpec: ModelSpec = ModelSpec.GEMMA_4_E2B_IT,
@@ -37,6 +40,8 @@ data class BenchmarkUiState(
   val engineState: EngineState = EngineState.Unloaded,
   val promptText: String = "",
   val responseText: String = "",
+  val injectRagContext: Boolean = true,
+  val lastRagChunkCount: Int = 0,
   val metrics: BenchmarkMetrics = BenchmarkMetrics(),
   val lastErrorText: String? = null,
   val transientMessage: String? = null,
@@ -59,6 +64,7 @@ class BenchmarkViewModel(
 ) : AndroidViewModel(application) {
 
   private val modelManager = ModelManager(application.applicationContext)
+  private val memoryDb = MemoryDatabaseHelper(application.applicationContext)
   private val llmEngine: LlmEngine = LiteRtEngine(application.applicationContext)
 
   private val deviceInfo = DeviceInfo(
@@ -371,14 +377,20 @@ class BenchmarkViewModel(
     _uiState.update { it.copy(promptText = text) }
   }
 
+  fun toggleInjectRagContext() {
+    _uiState.update { it.copy(injectRagContext = !it.injectRagContext) }
+  }
+
   fun clearOutput() {
     if (_uiState.value.isGenerating) return
     _uiState.update { state ->
       state.copy(
         responseText = "",
+        lastRagChunkCount = 0,
         metrics = state.metrics.copy(
           timeToFirstTokenMs = null,
           totalGenerationMs = null,
+          promptCharCount = 0,
           responseCharCount = 0,
           wasStoppedByUser = false,
         ),
@@ -387,8 +399,8 @@ class BenchmarkViewModel(
   }
 
   fun sendPrompt() {
-    val prompt = _uiState.value.promptText.trim()
-    if (prompt.isEmpty()) {
+    val userPrompt = _uiState.value.promptText.trim()
+    if (userPrompt.isEmpty()) {
       _uiState.update { it.copy(transientMessage = "Введите текст запроса.") }
       return
     }
@@ -403,8 +415,36 @@ class BenchmarkViewModel(
     val activeBackend = llmEngine.activeBackend ?: _uiState.value.selectedBackend
     val loadDuration = (_uiState.value.engineState as? EngineState.Ready)?.loadDurationMs
       ?: _uiState.value.metrics.engineLoadMs
+    val useRag = _uiState.value.injectRagContext
 
     generationJob = viewModelScope.launch {
+      val (fullPrompt, ragCount) = if (useRag) {
+        withContext(Dispatchers.IO) {
+          memoryDb.seedDefaultHelpIfEmpty()
+          val hits = memoryDb.searchRagContext(
+            query = userPrompt,
+            maxUserFacts = 3,
+            maxReadmeChunks = 2,
+          )
+          if (hits.isEmpty()) {
+            userPrompt to 0
+          } else {
+            val assembled = buildString {
+              appendLine("Контекст из локальной памяти (только проверенные записи):")
+              hits.forEach { entry ->
+                appendLine("- [${entry.title}] ${entry.content.trim()}")
+              }
+              appendLine()
+              append(userPrompt)
+            }
+            assembled to hits.size
+          }
+        }
+      } else {
+        userPrompt to 0
+      }
+
+      val promptLength = fullPrompt.length
       val startMs = SystemClock.elapsedRealtime()
       var firstTokenMs: Long? = null
       val accumulated = StringBuilder()
@@ -414,11 +454,13 @@ class BenchmarkViewModel(
         state.copy(
           engineState = EngineState.Generating(activeBackend),
           responseText = "",
+          lastRagChunkCount = ragCount,
           lastErrorText = null,
           metrics = BenchmarkMetrics(
             engineLoadMs = loadDuration,
             timeToFirstTokenMs = null,
             totalGenerationMs = null,
+            promptCharCount = promptLength,
             responseCharCount = 0,
             actualBackend = activeBackend.label,
             wasStoppedByUser = false,
@@ -427,7 +469,7 @@ class BenchmarkViewModel(
       }
 
       try {
-        llmEngine.generate(prompt).collect { chunk ->
+        llmEngine.generate(fullPrompt).collect { chunk ->
           val now = SystemClock.elapsedRealtime()
           if (firstTokenMs == null) {
             firstTokenMs = now - startMs
@@ -439,6 +481,7 @@ class BenchmarkViewModel(
               metrics = state.metrics.copy(
                 timeToFirstTokenMs = firstTokenMs,
                 totalGenerationMs = now - startMs,
+                promptCharCount = promptLength,
                 responseCharCount = accumulated.length,
               ),
             )
@@ -468,6 +511,7 @@ class BenchmarkViewModel(
             metrics = state.metrics.copy(
               timeToFirstTokenMs = firstTokenMs,
               totalGenerationMs = totalMs,
+              promptCharCount = promptLength,
               responseCharCount = accumulated.length,
               actualBackend = activeBackend.label,
               wasStoppedByUser = stoppedByUser,
@@ -517,6 +561,7 @@ class BenchmarkViewModel(
     engineLoadJob?.cancel()
     llmEngine.cancel()
     generationJob?.cancel()
+    memoryDb.close()
     // Best-effort async close without blocking main thread.
     val engineRef = llmEngine
     kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {

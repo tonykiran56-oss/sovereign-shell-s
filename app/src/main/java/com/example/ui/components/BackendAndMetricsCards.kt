@@ -355,12 +355,22 @@ fun MetricsSectionCard(
         )
       }
 
-      MetricTile(
-        label = stringResource(R.string.metric_backend),
-        value = metrics.actualBackend ?: stringResource(R.string.metric_empty),
-        accent = metrics.actualBackend != null,
+      Row(
         modifier = Modifier.fillMaxWidth(),
-      )
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        MetricTile(
+          label = stringResource(R.string.metric_prompt_chars),
+          value = if (metrics.promptCharCount > 0) "${metrics.promptCharCount}" else "—",
+          modifier = Modifier.weight(1f),
+        )
+        MetricTile(
+          label = stringResource(R.string.metric_backend),
+          value = metrics.actualBackend ?: stringResource(R.string.metric_empty),
+          accent = metrics.actualBackend != null,
+          modifier = Modifier.weight(1f),
+        )
+      }
     }
   }
 }

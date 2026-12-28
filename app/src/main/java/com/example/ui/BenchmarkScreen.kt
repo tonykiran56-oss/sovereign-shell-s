@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -74,6 +75,7 @@ import com.example.ui.theme.SovereignTheme
 fun BenchmarkScreen(
   viewModel: BenchmarkViewModel,
   modifier: Modifier = Modifier,
+  respectSafeDrawingInsets: Boolean = true,
 ) {
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
   val context = LocalContext.current
@@ -103,13 +105,17 @@ fun BenchmarkScreen(
   Scaffold(
     modifier = modifier.fillMaxSize(),
     containerColor = MaterialTheme.colorScheme.background,
-    contentWindowInsets = WindowInsets.safeDrawing,
+    contentWindowInsets = if (respectSafeDrawingInsets) WindowInsets.safeDrawing else WindowInsets(0, 0, 0, 0),
     snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
     bottomBar = {
       PromptComposerBar(
         promptText = uiState.promptText,
         isGenerating = uiState.isGenerating,
         canSend = uiState.isEngineLoaded && !uiState.isGenerating,
+        injectRagContext = uiState.injectRagContext,
+        lastRagChunkCount = uiState.lastRagChunkCount,
+        applyNavBarsPadding = respectSafeDrawingInsets,
+        onToggleRag = viewModel::toggleInjectRagContext,
         onPromptChange = viewModel::updatePrompt,
         onSend = viewModel::sendPrompt,
         onStop = viewModel::stopGeneration,
@@ -433,6 +439,10 @@ private fun PromptComposerBar(
   promptText: String,
   isGenerating: Boolean,
   canSend: Boolean,
+  injectRagContext: Boolean,
+  lastRagChunkCount: Int,
+  applyNavBarsPadding: Boolean,
+  onToggleRag: () -> Unit,
   onPromptChange: (String) -> Unit,
   onSend: () -> Unit,
   onStop: () -> Unit,
@@ -450,7 +460,7 @@ private fun PromptComposerBar(
     Box(
       modifier = Modifier
         .fillMaxWidth()
-        .navigationBarsPadding(),
+        .let { if (applyNavBarsPadding) it.navigationBarsPadding() else it },
       contentAlignment = Alignment.Center,
     ) {
       Column(
@@ -460,6 +470,28 @@ private fun PromptComposerBar(
           .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          FilterChip(
+            selected = injectRagContext,
+            onClick = onToggleRag,
+            enabled = !isGenerating,
+            label = {
+              Text(
+                text = if (injectRagContext && lastRagChunkCount > 0) {
+                  "${stringResource(R.string.toggle_rag_context)} · $lastRagChunkCount"
+                } else {
+                  stringResource(R.string.toggle_rag_context)
+                },
+                style = MaterialTheme.typography.labelSmall,
+              )
+            },
+            modifier = Modifier.testTag("toggle_rag_chip"),
+          )
+        }
         OutlinedTextField(
           value = promptText,
           onValueChange = onPromptChange,

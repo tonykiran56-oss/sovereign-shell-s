@@ -79,6 +79,7 @@ class BenchmarkUnitTest {
         engineLoadMs = 1234L,
         timeToFirstTokenMs = 250L,
         totalGenerationMs = 3400L,
+        promptCharCount = 412,
         responseCharCount = 128,
         actualBackend = "GPU",
         wasStoppedByUser = false,
@@ -92,6 +93,7 @@ class BenchmarkUnitTest {
     assertTrue(report.contains("Загрузка движка: 1234 мс"))
     assertTrue(report.contains("Время до первого фрагмента: 250 мс"))
     assertTrue(report.contains("Общее время ответа: 3400 мс"))
+    assertTrue(report.contains("Длина всего запроса: 412 симв."))
     assertTrue(report.contains("Символов ответа: 128"))
     assertTrue(report.contains("OpenCL init error"))
   }
