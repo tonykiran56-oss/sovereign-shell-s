@@ -92,7 +92,7 @@ private val SovereignShapes = Shapes(
 
 @Composable
 fun SovereignShellSTheme(
-  darkTheme: Boolean = isSystemInDarkTheme(),
+  darkTheme: Boolean = true,
   content: @Composable () -> Unit,
 ) {
   val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme

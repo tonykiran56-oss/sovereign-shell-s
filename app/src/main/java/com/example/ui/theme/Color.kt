@@ -2,35 +2,50 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Dark theme palette (Sovereign Graphite)
-val GraphiteBackground = Color(0xFF0E1116)
-val GraphiteSurface = Color(0xFF161B22)
-val GraphiteSurfaceVariant = Color(0xFF1F2630)
-val GraphiteSurfaceHigh = Color(0xFF252D38)
-val GraphiteOutline = Color(0xFF303845)
-val GraphiteOutlineSubtle = Color(0xFF232A34)
-val GraphiteOnSurface = Color(0xFFE6EDF3)
-val GraphiteOnSurfaceMuted = Color(0xFF8B949E)
+// Sovereign Shell S — OLED Tactical Interceptor Design System (Stage 1 Redesign)
+val OledBlack = Color(0xFF000000)
+val ObsidianSurface = Color(0xFF0E131B)
+val ObsidianSheetBg = Color(0xFF0A0E15)
+val ObsidianGradientTop = Color(0xEB131924)    // #131924 @ ~0.92f
+val ObsidianGradientBottom = Color(0xEB0B0F17) // #0B0F17 @ ~0.92f
+val ObsidianCodeBg = Color(0xFF070A10)
+val TitaniumBevelTop = Color(0x2EFFFFFF)
+val TitaniumBorder = Color(0x1AFFFFFF)
+val BioluminescentCyan = Color(0xFF2CE6FF)
+val EmeraldReady = Color(0xFF34D399)
+val AmberWarmup = Color(0xFFFBBF24)
+val SlateInactive = Color(0xFF64748B)
+val CrimsonOffline = Color(0xFFF87171)
 
-val TealPrimaryDark = Color(0xFF2DD4BF)
-val TealOnPrimaryDark = Color(0xFF05201D)
-val TealContainerDark = Color(0xFF0F3532)
-val TealOnContainerDark = Color(0xFF99F6E4)
+// Dark theme palette (OLED Obsidian)
+val GraphiteBackground = OledBlack
+val GraphiteSurface = ObsidianSurface
+val GraphiteSurfaceVariant = Color(0xFF151C27)
+val GraphiteSurfaceHigh = Color(0xFF1B2432)
+val GraphiteOutline = Color(0xFF273242)
+val GraphiteOutlineSubtle = TitaniumBorder
+val GraphiteOnSurface = Color(0xFFEBF2F7)
+val GraphiteOnSurfaceMuted = Color(0xFF8B9BAE)
+
+val TealPrimaryDark = BioluminescentCyan
+val TealOnPrimaryDark = Color(0xFF001C22)
+val TealContainerDark = Color(0xFF092A33)
+val TealOnContainerDark = Color(0xFF9DF2FF)
 
 val SteelSecondaryDark = Color(0xFF7DD3FC)
-val SteelContainerDark = Color(0xFF142A3A)
+val SteelContainerDark = Color(0xFF112636)
 val SteelOnContainerDark = Color(0xFFBAE6FD)
 
-val AmberWarningDark = Color(0xFFF59E0B)
-val AmberContainerDark = Color(0xFF332309)
+val AmberWarningDark = AmberWarmup
+val AmberContainerDark = Color(0xFF2E2208)
 val AmberOnContainerDark = Color(0xFFFDE68A)
 
-val CrimsonErrorDark = Color(0xFFF87171)
+val CrimsonErrorDark = CrimsonOffline
 val CrimsonOnErrorDark = Color(0xFF3F0D0D)
 val CrimsonContainerDark = Color(0xFF3A1619)
 val CrimsonOnContainerDark = Color(0xFFFECACA)
 
-// Light theme palette (Porcelain Slate)
+// Light theme palette (Porcelain Slate — retained for compatibility)
 val PorcelainBackground = Color(0xFFF4F6F9)
 val PorcelainSurface = Color(0xFFFFFFFF)
 val PorcelainSurfaceVariant = Color(0xFFEBEEF3)
@@ -58,24 +73,23 @@ val CrimsonOnErrorLight = Color(0xFFFFFFFF)
 val CrimsonContainerLight = Color(0xFFFEE2E2)
 val CrimsonOnContainerLight = Color(0xFF7F1D1D)
 
-// Colors from attached 11.6 Color.kt (used by MemoryScreen)
-val ObsidianBg = Color(0xFF090E14)
-val ObsidianSurface = Color(0xFF0F1722)
-val ObsidianSurfaceElevated = Color(0xFF142231)
-val ObsidianCardBorder = Color(0xFF1E3648)
+// Colors retained for MemoryScreen compatibility
+val ObsidianBg = OledBlack
+val ObsidianSurfaceElevated = Color(0xFF141C27)
+val ObsidianCardBorder = TitaniumBorder
 
 val CoreWhiteCyan = Color(0xFFE0FBFC)
-val CyanElectric = Color(0xFF00E5FF)
+val CyanElectric = BioluminescentCyan
 val CyanBright = Color(0xFF38BDF8)
-val CyanTealDark = Color(0xFF0E3A47)
+val CyanTealDark = Color(0xFF092A33)
 val CyanGlow = Color(0xFF06B6D4)
 
-val GoldAmber = Color(0xFFFFB300)
+val GoldAmber = AmberWarmup
 val GoldWarm = Color(0xFFF59E0B)
 
-val EmeraldOk = Color(0xFF34D399)
-val CoralError = Color(0xFFF87171)
+val EmeraldOk = EmeraldReady
+val CoralError = CrimsonOffline
 
-val TextPrimary = Color(0xFFE6F1F8)
+val TextPrimary = Color(0xFFEBF2F7)
 val TextSecondary = Color(0xFF8FA6B8)
-val TextMuted = Color(0xFF5D768A)
+val TextMuted = Color(0xFF607488)
