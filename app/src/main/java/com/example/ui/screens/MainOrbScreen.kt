@@ -119,6 +119,7 @@ import com.example.ui.BenchmarkViewModel
 import com.example.ui.components.CognitiveOrb
 import com.example.ui.components.CoreState
 import com.example.ui.components.DeviceTelemetrySnapshot
+import com.example.ui.components.ModePopoverOverlay
 import com.example.ui.components.OrbChatHistoryList
 import com.example.ui.components.OrbChatMessage
 import com.example.ui.components.OrbDialogTelemetryHeader
@@ -127,6 +128,7 @@ import com.example.ui.components.normalizeRmsToAudioLevel
 import com.example.ui.components.obsidianBevel
 import com.example.ui.components.obsidianSheetBevel
 import com.example.ui.components.readDeviceTelemetrySnapshot
+import com.example.ui.components.readTextDocumentFromUri
 import com.example.ui.components.resolveCoreState
 import com.example.ui.theme.AmberWarmup
 import com.example.ui.theme.BioluminescentCyan
@@ -153,6 +155,8 @@ fun MainOrbScreen(
     viewModel: BenchmarkViewModel,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
+    voiceInputEnabled: Boolean = true,
+    onAttachRagFile: (fileName: String, content: String) -> Unit = { _, _ -> },
     onPlusClick: () -> Unit = {},
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -382,8 +386,23 @@ fun MainOrbScreen(
         if (granted) startSelectedStt() else viewModel.notifyMessage(micDeniedMsg)
     }
 
+    val ragFilePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            val loaded = readTextDocumentFromUri(context, uri)
+            if (loaded != null) {
+                onAttachRagFile(loaded.first, loaded.second)
+            } else {
+                viewModel.notifyMessage("Не удалось прочитать текстовый файл.")
+            }
+        }
+    }
+
     val onMicClick: () -> Unit = {
-        if (uiState.sttState.isListening) {
+        if (!voiceInputEnabled) {
+            viewModel.notifyMessage("Голосовой ввод отключён в настройках.")
+        } else if (uiState.sttState.isListening) {
             stopMicImmediate(false)
         } else {
             val granted = ContextCompat.checkSelfPermission(
@@ -416,7 +435,11 @@ fun MainOrbScreen(
         ),
     )
 
-    BackHandler(enabled = sheetState.currentValue == DialogSheetAnchor.EXPANDED) {
+    BackHandler(enabled = isPlusRotated) {
+        isPlusRotated = false
+    }
+
+    BackHandler(enabled = !isPlusRotated && sheetState.currentValue == DialogSheetAnchor.EXPANDED) {
         scope.launch { sheetState.animateTo(DialogSheetAnchor.COLLAPSED) }
     }
 
@@ -670,6 +693,24 @@ fun MainOrbScreen(
                         ),
                 )
             }
+
+            // Stage 3: Floating '+' Mode & Target Popover rendered above BottomInputDock (no blur)
+            ModePopoverOverlay(
+                visible = isPlusRotated,
+                activeMode = uiState.activeMode,
+                chatTarget = uiState.chatTarget,
+                isGenerating = uiState.isGenerating,
+                isTransferring = uiState.isTransferring,
+                onSelectMode = viewModel::selectChatMode,
+                onSelectTarget = viewModel::selectChatTarget,
+                onAttachFileClick = {
+                    ragFilePickerLauncher.launch(
+                        arrayOf("text/*", "application/json", "application/xml"),
+                    )
+                },
+                onDismiss = { isPlusRotated = false },
+                modifier = Modifier.fillMaxSize(),
+            )
 
             // Snackbars rendered above collapsed dock
             SnackbarHost(
