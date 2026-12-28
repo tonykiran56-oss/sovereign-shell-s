@@ -19,6 +19,7 @@ import com.example.audio.StreamingTtsManager
 import com.example.audio.SttPolicy
 import com.example.audio.SttUiState
 import com.example.audio.TtsUiState
+import com.example.audio.VoiceSessionController
 import com.example.data.MemoryDatabaseHelper
 import com.example.data.ModelManager
 import com.example.data.TransferEvent
@@ -89,6 +90,7 @@ class BenchmarkViewModel(
   private val memoryDb = MemoryDatabaseHelper(application.applicationContext)
   private val llmEngine: LlmEngine = LiteRtEngine(application.applicationContext)
   private val ttsManager = StreamingTtsManager(application.applicationContext, viewModelScope)
+  private val voiceSession = VoiceSessionController()
   private val sttPrefs = application.applicationContext.getSharedPreferences(STT_PREFS_NAME, Context.MODE_PRIVATE)
 
   private val deviceInfo = DeviceInfo(
@@ -114,11 +116,31 @@ class BenchmarkViewModel(
   private var engineLoadJob: Job? = null
   private var generationJob: Job? = null
   private var voskDownloadJob: Job? = null
+  private var lastForwardedTtsErrorId: Long = 0L
 
   init {
     viewModelScope.launch {
       ttsManager.state.collect { ttsSnapshot ->
-        _uiState.update { it.copy(ttsState = ttsSnapshot) }
+        val newError = if (
+          ttsSnapshot.errorEventId > lastForwardedTtsErrorId &&
+          !ttsSnapshot.lastErrorMessage.isNullOrBlank()
+        ) {
+          lastForwardedTtsErrorId = ttsSnapshot.errorEventId
+          ttsSnapshot.lastErrorMessage
+        } else {
+          null
+        }
+        _uiState.update { state ->
+          state.copy(
+            ttsState = ttsSnapshot,
+            metrics = state.metrics.copy(
+              ttsVoiceName = ttsSnapshot.selectedVoiceName,
+              ttsRequiresNetwork = ttsSnapshot.selectedVoiceRequiresNetwork,
+              ttsTimeToFirstAudioMs = ttsSnapshot.lastFirstAudioMs,
+            ),
+            transientMessage = newError ?: state.transientMessage,
+          )
+        }
       }
     }
     viewModelScope.launch {
@@ -131,6 +153,7 @@ class BenchmarkViewModel(
     val savedEngine = runCatching { SttEngine.valueOf(savedEngineName ?: "") }
       .getOrDefault(SttEngine.ANDROID_SPEECH)
     val savedSha = sttPrefs.getString(KEY_VOSK_SHA256, null)
+    val autoSendVoice = sttPrefs.getBoolean(KEY_AUTO_SEND_VOICE, true)
     val installDir = VoskModelManager.getInstallDir(app)
     val installed = VoskModelManager.isModelInstalled(installDir)
     return SttUiState(
@@ -138,6 +161,7 @@ class BenchmarkViewModel(
       voskModelInstalled = installed,
       voskModelInstallPath = installDir.absolutePath,
       voskVerifiedSha256 = savedSha,
+      autoSendVoice = autoSendVoice,
     )
   }
 
@@ -478,6 +502,22 @@ class BenchmarkViewModel(
     }
   }
 
+  fun openTtsSettings() {
+    val app = getApplication<Application>()
+    StreamingTtsManager.openTtsSettings(app).onFailure { err ->
+      val detail = err.message?.takeIf { it.isNotBlank() } ?: err::class.java.simpleName
+      _uiState.update {
+        it.copy(transientMessage = app.getString(R.string.tts_error_open_settings, detail))
+      }
+    }
+  }
+
+  fun refreshTtsIfUnavailable() {
+    if (!ttsManager.state.value.isRussianReady) {
+      ttsManager.refreshVoiceSelection()
+    }
+  }
+
   fun selectSttEngine(engine: SttEngine) {
     sttPrefs.edit().putString(KEY_STT_ENGINE, engine.name).apply()
     val current = _uiState.value.sttState
@@ -502,6 +542,13 @@ class BenchmarkViewModel(
         ),
         transientMessage = reason,
       )
+    }
+  }
+
+  fun setAutoSendVoice(enabled: Boolean) {
+    sttPrefs.edit().putBoolean(KEY_AUTO_SEND_VOICE, enabled).apply()
+    _uiState.update { state ->
+      state.copy(sttState = state.sttState.copy(autoSendVoice = enabled))
     }
   }
 
@@ -682,14 +729,49 @@ class BenchmarkViewModel(
   }
 
   /**
-   * Inserts recognized speech into the prompt input field.
-   * If it matches a whitelisted quick command, executes it immediately without calling the LLM.
+   * Starts a fresh voice capture session:
+   * clears the prompt field and stops TTS so the microphone never hears the app's voice output.
    */
-  fun handleRecognizedVoiceInput(spoken: String) {
-    val clean = spoken.trim()
-    if (clean.isEmpty()) return
-    appendRecognizedPromptText(clean)
-    tryHandleQuickCommand(clean)
+  fun beginVoiceSession(): Long {
+    ttsManager.cancelQueue()
+    _uiState.update { state ->
+      state.copy(
+        promptText = "",
+        lastResponseFromQuickAction = false,
+      )
+    }
+    return voiceSession.beginSession()
+  }
+
+  fun isVoiceSessionActive(sessionId: Long): Boolean = voiceSession.isActive(sessionId)
+
+  fun cancelVoiceSession(sessionId: Long? = null) {
+    val cancelled = voiceSession.cancelSession(sessionId)
+    if (sessionId == null || cancelled) {
+      setListening(false)
+    }
+  }
+
+  /**
+   * Completes [sessionId] once.
+   * Empty results are ignored; when [SttUiState.autoSendVoice] is enabled,
+   * routes through [sendPrompt] so whitelisted quick commands run before the LLM.
+   */
+  fun completeVoiceSession(sessionId: Long, spoken: String): Boolean {
+    if (voiceSession.isActive(sessionId)) {
+      setListening(false)
+    }
+    return voiceSession.completeSession(
+      sessionId = sessionId,
+      recognizedText = spoken,
+      autoSend = _uiState.value.sttState.autoSendVoice,
+      onPutText = { clean ->
+        _uiState.update { it.copy(promptText = clean) }
+      },
+      onSend = {
+        sendPrompt()
+      },
+    )
   }
 
   /**
@@ -808,6 +890,11 @@ class BenchmarkViewModel(
       val ttsSnapshot = ttsManager.state.value
       if (ttsSnapshot.enabled && ttsSnapshot.isRussianReady) {
         ttsManager.speakTestPhrase(reply)
+      } else if (ttsSnapshot.enabled && ttsSnapshot.hasError) {
+        val warn = ttsSnapshot.lastErrorMessage
+          ?: ttsSnapshot.statusMessage
+          ?: getApplication<Application>().getString(R.string.tts_status_ru_missing)
+        _uiState.update { it.copy(transientMessage = warn) }
       }
     }
   }
@@ -897,7 +984,7 @@ class BenchmarkViewModel(
         _uiState.update { it.copy(transientMessage = warning) }
       }
       if (ttsActive) {
-        ttsManager.startQueue()
+        ttsManager.startQueue(requestStartMs = startMs)
       }
 
       _uiState.update { state ->
@@ -914,6 +1001,9 @@ class BenchmarkViewModel(
             responseCharCount = 0,
             actualBackend = activeBackend.label,
             wasStoppedByUser = false,
+            ttsVoiceName = ttsSnapshot.selectedVoiceName,
+            ttsRequiresNetwork = ttsSnapshot.selectedVoiceRequiresNetwork,
+            ttsTimeToFirstAudioMs = null,
           ),
         )
       }
@@ -985,6 +1075,7 @@ class BenchmarkViewModel(
   }
 
   fun stopGeneration() {
+    voiceSession.cancelSession()
     llmEngine.cancel()
     generationJob?.cancel()
     ttsManager.cancelQueue()
@@ -995,12 +1086,18 @@ class BenchmarkViewModel(
 
   fun buildDiagnosticReport(): String {
     val state = _uiState.value
+    val tts = ttsManager.state.value
+    val mergedMetrics = state.metrics.copy(
+      ttsVoiceName = state.metrics.ttsVoiceName ?: tts.selectedVoiceName,
+      ttsRequiresNetwork = state.metrics.ttsRequiresNetwork ?: tts.selectedVoiceRequiresNetwork,
+      ttsTimeToFirstAudioMs = state.metrics.ttsTimeToFirstAudioMs ?: tts.lastFirstAudioMs,
+    )
     return BenchmarkReportFormatter.buildReport(
       deviceInfo = deviceInfo,
       modelInfo = state.localModel,
       requestedBackend = state.selectedBackend,
-      metrics = state.metrics,
-      errorText = state.lastErrorText,
+      metrics = mergedMetrics,
+      errorText = state.lastErrorText ?: tts.lastErrorMessage,
     )
   }
 
@@ -1044,5 +1141,6 @@ class BenchmarkViewModel(
     private const val STT_PREFS_NAME = "sovereign_shell_s_stt_prefs"
     private const val KEY_STT_ENGINE = "stt_engine"
     private const val KEY_VOSK_SHA256 = "vosk_verified_sha256"
+    private const val KEY_AUTO_SEND_VOICE = "auto_send_voice"
   }
 }

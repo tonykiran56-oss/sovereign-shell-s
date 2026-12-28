@@ -83,6 +83,9 @@ class BenchmarkUnitTest {
         responseCharCount = 128,
         actualBackend = "GPU",
         wasStoppedByUser = false,
+        ttsVoiceName = "ru-ru-x-ruf-local",
+        ttsRequiresNetwork = false,
+        ttsTimeToFirstAudioMs = 310L,
       ),
       errorText = "OpenCL init error",
     )
@@ -95,6 +98,9 @@ class BenchmarkUnitTest {
     assertTrue(report.contains("Общее время ответа: 3400 мс"))
     assertTrue(report.contains("Длина всего запроса: 412 симв."))
     assertTrue(report.contains("Символов ответа: 128"))
+    assertTrue(report.contains("Голос TTS: ru-ru-x-ruf-local"))
+    assertTrue(report.contains("Сеть для голоса TTS: нет"))
+    assertTrue(report.contains("Время до первого звука TTS: 310 мс"))
     assertTrue(report.contains("OpenCL init error"))
   }
 }

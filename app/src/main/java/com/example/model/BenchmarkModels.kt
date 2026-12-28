@@ -79,6 +79,9 @@ data class BenchmarkMetrics(
   val responseCharCount: Int = 0,
   val actualBackend: String? = null,
   val wasStoppedByUser: Boolean = false,
+  val ttsVoiceName: String? = null,
+  val ttsRequiresNetwork: Boolean? = null,
+  val ttsTimeToFirstAudioMs: Long? = null,
 )
 
 data class DeviceInfo(
@@ -150,6 +153,17 @@ object BenchmarkReportFormatter {
       appendLine("Длина всего запроса: ${metrics.promptCharCount} симв.")
       appendLine("Символов ответа: ${metrics.responseCharCount}")
       appendLine("Прервано кнопкой «Стоп»: ${if (metrics.wasStoppedByUser) "да" else "нет"}")
+      appendLine("Голос TTS: ${metrics.ttsVoiceName ?: "—"}")
+      appendLine(
+        "Сеть для голоса TTS: ${
+          when (metrics.ttsRequiresNetwork) {
+            true -> "да"
+            false -> "нет"
+            null -> "—"
+          }
+        }",
+      )
+      appendLine("Время до первого звука TTS: ${metrics.ttsTimeToFirstAudioMs?.let { "$it мс" } ?: "—"}")
       appendLine("Ошибка: ${errorText?.takeIf { it.isNotBlank() } ?: "нет"}")
     }.trimEnd()
   }

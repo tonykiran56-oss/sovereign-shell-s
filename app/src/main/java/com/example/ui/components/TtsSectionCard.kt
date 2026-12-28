@@ -16,6 +16,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -43,15 +44,19 @@ fun TtsSectionCard(
     onRateChange: (Float) -> Unit,
     onPitchChange: (Float) -> Unit,
     onTestVoice: () -> Unit,
+    onOpenTtsSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val semantic = SovereignTheme.semanticColors
-    val statusBg = when {
+    val isRuntimeError = !ttsState.lastErrorMessage.isNullOrBlank() && !ttsState.hasVoiceIssue
+    val bannerColor = when {
+        isRuntimeError -> MaterialTheme.colorScheme.errorContainer
         ttsState.hasVoiceIssue -> semantic.warningContainer
         ttsState.isSpeaking -> MaterialTheme.colorScheme.primaryContainer
         else -> MaterialTheme.colorScheme.background
     }
-    val statusFg = when {
+    val bannerFg = when {
+        isRuntimeError -> MaterialTheme.colorScheme.onErrorContainer
         ttsState.hasVoiceIssue -> semantic.warning
         ttsState.isSpeaking -> MaterialTheme.colorScheme.primary
         else -> MaterialTheme.colorScheme.onSurfaceVariant
@@ -63,7 +68,11 @@ fun TtsSectionCard(
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(
             width = 1.dp,
-            color = if (ttsState.hasVoiceIssue) semantic.warning.copy(alpha = 0.5f) else semantic.borderSubtle,
+            color = when {
+                isRuntimeError -> MaterialTheme.colorScheme.error.copy(alpha = 0.6f)
+                ttsState.hasVoiceIssue -> semantic.warning.copy(alpha = 0.5f)
+                else -> semantic.borderSubtle
+            },
         ),
     ) {
         Column(
@@ -115,12 +124,12 @@ fun TtsSectionCard(
 
             ttsState.statusMessage?.let { statusText ->
                 androidx.compose.material3.Surface(
-                    color = statusBg,
+                    color = bannerColor,
                     shape = RoundedCornerShape(10.dp),
-                    border = if (ttsState.hasVoiceIssue) {
-                        BorderStroke(1.dp, semantic.warning.copy(alpha = 0.4f))
-                    } else {
-                        null
+                    border = when {
+                        isRuntimeError -> BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f))
+                        ttsState.hasVoiceIssue -> BorderStroke(1.dp, semantic.warning.copy(alpha = 0.4f))
+                        else -> null
                     },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -131,21 +140,67 @@ fun TtsSectionCard(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        if (ttsState.hasVoiceIssue) {
+                        if (ttsState.hasError) {
                             Icon(
                                 imageVector = Icons.Rounded.WarningAmber,
                                 contentDescription = stringResource(R.string.cd_error_icon),
-                                tint = semantic.warning,
+                                tint = if (isRuntimeError) MaterialTheme.colorScheme.error else semantic.warning,
                                 modifier = Modifier.size(18.dp),
                             )
                         }
                         Text(
                             text = statusText,
                             style = MaterialTheme.typography.bodySmall,
-                            color = statusFg,
+                            color = bannerFg,
                         )
                     }
                 }
+            }
+
+            if (ttsState.hasVoiceIssue) {
+                OutlinedButton(
+                    onClick = onOpenTtsSettings,
+                    shape = MaterialTheme.shapes.medium,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("open_tts_settings_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Settings,
+                        contentDescription = stringResource(R.string.cd_tts_settings_icon),
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(R.string.btn_open_tts_settings),
+                        maxLines = 1,
+                    )
+                }
+            }
+
+            if (!ttsState.selectedVoiceName.isNullOrBlank()) {
+                val netLabel = when (ttsState.selectedVoiceRequiresNetwork) {
+                    true -> "да"
+                    false -> "нет"
+                    null -> "—"
+                }
+                Text(
+                    text = stringResource(R.string.tts_voice_info_line, ttsState.selectedVoiceName, netLabel),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.testTag("tts_voice_info"),
+                )
+            }
+
+            ttsState.lastFirstAudioMs?.let { firstAudioMs ->
+                Text(
+                    text = stringResource(R.string.tts_first_audio_line, "$firstAudioMs мс"),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.testTag("tts_first_audio_info"),
+                )
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {

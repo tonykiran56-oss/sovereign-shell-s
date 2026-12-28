@@ -6,6 +6,7 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import com.example.nativebridge.VoskSttEngine
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.log10
 import kotlin.math.sqrt
 import kotlinx.coroutines.CoroutineScope
@@ -24,16 +25,17 @@ import org.json.JSONObject
 class VoskAudioRecorder(
     private val scope: CoroutineScope,
     private val onRmsChanged: (Float) -> Unit,
-    private val onFinished: (recognizedText: String) -> Unit
+    private val onFinished: (sessionId: Long, recognizedText: String) -> Unit
 ) {
     private var recordJob: Job? = null
     private val discardResult = AtomicBoolean(false)
+    private val activeSessionId = AtomicLong(0L)
 
     val isActive: Boolean
         get() = recordJob?.isActive == true
 
     @SuppressLint("MissingPermission")
-    fun start(autoStopAfterPhrase: Boolean = true): Boolean {
+    fun start(sessionId: Long = 0L, autoStopAfterPhrase: Boolean = true): Boolean {
         if (isActive) return true
 
         val sampleRate = SAMPLE_RATE_HZ
@@ -63,6 +65,8 @@ class VoskAudioRecorder(
         }
 
         discardResult.set(false)
+        activeSessionId.set(sessionId)
+        val jobSessionId = sessionId
         recordJob = scope.launch(Dispatchers.IO) {
             val pcm = ShortArray(2048)
             val finalBuffer = StringBuilder()
@@ -117,8 +121,10 @@ class VoskAudioRecorder(
                 }
                 val spoken = if (shouldDeliver) finalBuffer.toString().trim() else ""
                 withContext(NonCancellable + Dispatchers.Main) {
-                    recordJob = null
-                    onFinished(spoken)
+                    if (activeSessionId.get() == jobSessionId) {
+                        recordJob = null
+                    }
+                    onFinished(jobSessionId, spoken)
                 }
             }
         }

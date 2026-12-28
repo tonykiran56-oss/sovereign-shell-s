@@ -89,6 +89,7 @@ import com.example.ui.components.ModelSectionCard
 import com.example.ui.components.SttSectionCard
 import com.example.ui.components.TtsSectionCard
 import com.example.ui.theme.SovereignTheme
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.launch
 
 @Composable
@@ -125,21 +126,23 @@ fun BenchmarkScreen(
     }
   }
 
+  val activeMicSessionId = remember { AtomicLong(0L) }
+
   val voskRecorder = remember {
     VoskAudioRecorder(
       scope = uiScope,
       onRmsChanged = { rmsDb -> viewModel.updateVoiceRms(rmsDb) },
-      onFinished = { spoken ->
-        viewModel.setListening(false)
-        if (spoken.isNotBlank()) {
-          viewModel.handleRecognizedVoiceInput(spoken)
-        }
+      onFinished = { sid, spoken ->
+        viewModel.completeVoiceSession(sid, spoken)
       },
     )
   }
 
-  val stopMicImmediate: (Boolean) -> Unit = remember(speechRecognizer, voskRecorder) {
+  val stopMicImmediate: (Boolean) -> Unit = remember(speechRecognizer, voskRecorder, activeMicSessionId) {
     { discard ->
+      if (discard) {
+        viewModel.cancelVoiceSession(activeMicSessionId.get())
+      }
       if (voskRecorder.isActive) {
         voskRecorder.stop(discard = discard)
       }
@@ -159,10 +162,11 @@ fun BenchmarkScreen(
       }
       override fun onBufferReceived(buffer: ByteArray?) {}
       override fun onEndOfSpeech() {
+        // Turn off mic indicator on pause, but keep the session open so onResults can complete it once.
         viewModel.setListening(false)
       }
       override fun onError(error: Int) {
-        viewModel.setListening(false)
+        viewModel.cancelVoiceSession(activeMicSessionId.get())
         if (error != SpeechRecognizer.ERROR_CLIENT &&
           error != SpeechRecognizer.ERROR_NO_MATCH
         ) {
@@ -170,12 +174,9 @@ fun BenchmarkScreen(
         }
       }
       override fun onResults(results: Bundle?) {
-        viewModel.setListening(false)
         val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-        val spokenText = matches?.firstOrNull()?.trim()
-        if (!spokenText.isNullOrEmpty()) {
-          viewModel.handleRecognizedVoiceInput(spokenText)
-        }
+        val spokenText = matches?.firstOrNull()?.trim().orEmpty()
+        viewModel.completeVoiceSession(activeMicSessionId.get(), spokenText)
       }
       override fun onPartialResults(partialResults: Bundle?) {}
       override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -188,33 +189,47 @@ fun BenchmarkScreen(
 
   DisposableEffect(lifecycleOwner, speechRecognizer, voskRecorder) {
     val observer = LifecycleEventObserver { _, event ->
-      if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
-        stopMicImmediate(true)
+      when (event) {
+        Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> stopMicImmediate(true)
+        Lifecycle.Event.ON_RESUME -> viewModel.refreshTtsIfUnavailable()
+        else -> Unit
       }
     }
     lifecycleOwner.lifecycle.addObserver(observer)
     onDispose {
       lifecycleOwner.lifecycle.removeObserver(observer)
+      viewModel.cancelVoiceSession(activeMicSessionId.get())
       voskRecorder.stop(discard = true)
     }
   }
 
   val startSelectedStt: () -> Unit = {
+    // Clears prompt input and stops TTS before opening the mic so it never hears app speech.
+    val sid = viewModel.beginVoiceSession()
+    activeMicSessionId.set(sid)
+
     if (uiState.sttState.selectedEngine == SttEngine.VOSK_OFFLINE) {
       uiScope.launch {
         // Explicit check: never fall back silently to Android STT when Vosk is unavailable.
         val ready = viewModel.ensureVoskReadyForVoiceInput()
+        if (!viewModel.isVoiceSessionActive(sid)) {
+          return@launch
+        }
         if (ready) {
-          val started = voskRecorder.start(autoStopAfterPhrase = true)
+          val started = voskRecorder.start(sessionId = sid, autoStopAfterPhrase = true)
           if (started) {
             viewModel.setListening(true, rmsDb = 0.35f)
           } else {
+            viewModel.cancelVoiceSession(sid)
             viewModel.notifyMessage(voskRecorderFailedMsg)
           }
+        } else {
+          viewModel.cancelVoiceSession(sid)
         }
       }
     } else {
       if (speechRecognizer == null) {
+        viewModel.cancelVoiceSession(sid)
         viewModel.notifyMessage(androidSttUnavailableMsg)
       } else {
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -370,11 +385,13 @@ fun BenchmarkScreen(
           onRateChange = viewModel::setTtsSpeechRate,
           onPitchChange = viewModel::setTtsPitch,
           onTestVoice = viewModel::testTtsVoice,
+          onOpenTtsSettings = viewModel::openTtsSettings,
         )
 
         SttSectionCard(
           sttState = uiState.sttState,
           onSelectEngine = viewModel::selectSttEngine,
+          onToggleAutoSend = viewModel::setAutoSendVoice,
           onDownloadVosk = viewModel::downloadVoskModel,
           onCancelVoskDownload = viewModel::cancelVoskDownload,
           onDeleteVosk = viewModel::deleteVoskModel,

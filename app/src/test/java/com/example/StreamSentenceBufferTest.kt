@@ -46,4 +46,22 @@ class StreamSentenceBufferTest {
         val buf = StreamSentenceBuffer()
         assertNull(buf.flush())
     }
+
+    @Test
+    fun emitsImmediatelyWhenExclamationOrQuestionEndsAChunk() {
+        val buf = StreamSentenceBuffer()
+        val emittedBeforeFlush = mutableListOf<String>()
+
+        assertTrue(buf.append("Привет!").isEmpty())
+        emittedBeforeFlush += buf.append(" Как дела?")
+        assertEquals(listOf("Привет!"), emittedBeforeFlush)
+
+        emittedBeforeFlush += buf.append(" Всё хорошо.")
+        assertEquals(listOf("Привет!", "Как дела?"), emittedBeforeFlush)
+
+        emittedBeforeFlush += buf.append(" Конец")
+        assertEquals(listOf("Привет!", "Как дела?", "Всё хорошо."), emittedBeforeFlush)
+
+        assertEquals("Конец", buf.flush())
+    }
 }

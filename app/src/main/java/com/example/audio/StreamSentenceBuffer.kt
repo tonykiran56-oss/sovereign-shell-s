@@ -88,7 +88,13 @@ class StreamSentenceBuffer(
             if (ch == '\n') {
                 emitIfReady(emitted, force = true)
             } else if (ch == '!' || ch == '?') {
-                if (i < rawAccum.length && rawAccum[i] !in charArrayOf('!', '?', '.')) {
+                if (i >= rawAccum.length) {
+                    sentenceBuf.deleteCharAt(sentenceBuf.length - 1)
+                    rawAccum.setLength(0)
+                    rawAccum.append(ch)
+                    return emitted
+                }
+                if (rawAccum[i] !in charArrayOf('!', '?', '.')) {
                     emitIfReady(emitted, force = false)
                 }
             } else if (ch == '.') {
