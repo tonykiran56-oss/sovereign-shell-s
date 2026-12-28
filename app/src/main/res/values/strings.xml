@@ -57,13 +57,24 @@
     <string name="btn_test_voice">Проверить голос</string>
     <string name="tts_status_initializing">Инициализация TTS…</string>
     <string name="tts_status_ready">Офлайн-голос RU готов</string>
+    <string name="tts_status_online_ready">Онлайн-голос RU готов</string>
     <string name="tts_status_speaking">Идёт озвучка…</string>
     <string name="tts_status_disabled">Озвучка выключена</string>
-    <string name="tts_status_ru_missing">Русский офлайн-голос TTS не установлен. Откройте настройки синтеза речи и скачайте русский пакет.</string>
-    <string name="tts_status_ru_offline_only_network">Найден только сетевой или неустановленный русский голос TTS. Автопереключение на сеть или английский отключено — скачайте офлайн-голос в настройках.</string>
+    <string name="tts_status_ru_missing">Русский офлайн-голос TTS не установлен. Откройте настройки синтеза речи, установите RHVoice или включите «Онлайн».</string>
+    <string name="tts_status_ru_offline_only_network">Найден только сетевой или неустановленный русский голос TTS. Автопереключение на сеть или английский отключено — установите RHVoice или включите «Онлайн».</string>
+    <string name="tts_status_online_ru_missing">В режиме «Онлайн» не найден ни один русский голос TTS. Проверьте настройки синтеза речи. Режим не изменён.</string>
     <string name="tts_status_engine_error">Служба TTS недоступна на этом устройстве.</string>
+    <string name="tts_mode_offline">Офлайн</string>
+    <string name="tts_mode_online">Онлайн</string>
+    <string name="tts_online_badge">Онлайн-голос</string>
+    <string name="tts_online_consent_title">Включить онлайн-голос?</string>
+    <string name="tts_online_consent_message">Текст ответа, включая данные из памяти, уходит поставщику синтезатора речи. Режим «Онлайн» включается только вручную.</string>
+    <string name="btn_enable_online_tts">Включить</string>
+    <string name="btn_cancel_online_tts">Отмена</string>
+    <string name="tts_error_online_no_network">Режим «Онлайн»: нет подключения к сети. Голос недоступен, режим не изменён.</string>
+    <string name="tts_error_online_failed">Режим «Онлайн»: голос не ответил (%1$s, %2$d). Режим не изменён.</string>
     <string name="tts_error_voices_query">Не удалось получить список голосов TTS: %1$s</string>
-    <string name="tts_error_set_voice">Не удалось выбрать русский офлайн-голос TTS: %1$s</string>
+    <string name="tts_error_set_voice">Не удалось выбрать русский голос TTS: %1$s</string>
     <string name="tts_error_speak_code">Ошибка озвучки speak(): %1$s (%2$d)</string>
     <string name="tts_error_speak_exception">Исключение при вызове speak(): %1$s</string>
     <string name="tts_error_on_error_code">Ошибка озвучки (onError): %1$s (%2$d)</string>
@@ -76,6 +87,7 @@
     <string name="cd_tts_icon">Озвучка ответов</string>
     <string name="cd_test_voice_icon">Проверить голос</string>
     <string name="cd_tts_settings_icon">Открыть настройки синтеза речи</string>
+    <string name="cd_online_voice_badge">Активен онлайн-голос синтезатора речи</string>
 
     <string name="section_stt_title">Голосовой ввод (STT)</string>
     <string name="stt_engine_android">Android STT</string>

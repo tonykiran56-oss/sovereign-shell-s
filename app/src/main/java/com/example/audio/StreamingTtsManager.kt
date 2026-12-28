@@ -3,13 +3,14 @@ package com.example.audio
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.SystemClock
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import com.example.R
-import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -23,6 +24,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+
+enum class TtsVoiceMode {
+    OFFLINE,
+    ONLINE
+}
 
 enum class TtsAvailability {
     INITIALIZING,
@@ -59,6 +65,8 @@ sealed class VoiceSelectionResult {
 
 data class TtsUiState(
     val enabled: Boolean = true,
+    val voiceMode: TtsVoiceMode = TtsVoiceMode.OFFLINE,
+    val onlineConsentAccepted: Boolean = false,
     val availability: TtsAvailability = TtsAvailability.INITIALIZING,
     val isSpeaking: Boolean = false,
     val speechRate: Float = StreamingTtsManager.DEFAULT_SPEECH_RATE,
@@ -73,6 +81,9 @@ data class TtsUiState(
     val isRussianReady: Boolean
         get() = availability == TtsAvailability.READY
 
+    val isOnlineVoiceMode: Boolean
+        get() = voiceMode == TtsVoiceMode.ONLINE
+
     val hasVoiceIssue: Boolean
         get() = availability == TtsAvailability.RUSSIAN_MISSING || availability == TtsAvailability.ENGINE_ERROR
 
@@ -81,17 +92,18 @@ data class TtsUiState(
 }
 
 /**
- * Manages offline sentence-by-sentence Android [TextToSpeech] playback during streaming output.
- * Requirements:
- * - Picks only a Russian voice with isNetworkConnectionRequired == false and installed voice data.
- * - Never falls back silently to network or English voices.
- * - Surfaces speak() and onError() failures visibly instead of swallowing them.
+ * Manages sentence-by-sentence Android [TextToSpeech] playback during streaming output.
+ * Rules:
+ * - Default mode is OFFLINE: only Russian voices with isNetworkConnectionRequired == false and installed data.
+ * - ONLINE mode is enabled only by explicit user action after consent; never switched automatically on errors.
+ * - Surfaces missing connectivity, speak(), and onError() failures visibly without changing voiceMode.
  * - Measures latency from queue start to the first spoken audio callback (onStart).
  */
 class StreamingTtsManager(
     context: Context,
     private val scope: CoroutineScope,
     private val clockMs: () -> Long = { SystemClock.elapsedRealtime() },
+    private val isNetworkAvailable: () -> Boolean = { checkNetworkAvailable(context.applicationContext) },
 ) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -107,9 +119,14 @@ class StreamingTtsManager(
     private var activeQueueStartMs: Long? = null
     private var activeQueueFirstAudioRecorded: Boolean = false
 
+    private val initialMode = parseVoiceMode(prefs.getString(KEY_VOICE_MODE, TtsVoiceMode.OFFLINE.name))
+    private val initialConsent = prefs.getBoolean(KEY_ONLINE_CONSENT_ACCEPTED, false)
+
     private val _state = MutableStateFlow(
         TtsUiState(
             enabled = prefs.getBoolean(KEY_ENABLED, true),
+            voiceMode = initialMode,
+            onlineConsentAccepted = initialConsent,
             availability = TtsAvailability.INITIALIZING,
             isSpeaking = false,
             speechRate = clampSpeechRate(prefs.getFloat(KEY_SPEECH_RATE, DEFAULT_SPEECH_RATE)),
@@ -137,7 +154,7 @@ class StreamingTtsManager(
 
                 engineInitialized = true
                 attachProgressListener()
-                applyOfflineRussianVoiceSelection()
+                applyRussianVoiceSelection()
             }
         }.onFailure { err ->
             engineInitialized = false
@@ -168,23 +185,35 @@ class StreamingTtsManager(
 
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
-                val msg = appContext.getString(R.string.tts_error_on_error_unknown)
+                val current = _state.value
+                val msg = if (current.voiceMode == TtsVoiceMode.ONLINE) {
+                    appContext.getString(
+                        R.string.tts_error_online_failed,
+                        "UNKNOWN",
+                        TextToSpeech.ERROR,
+                    )
+                } else {
+                    appContext.getString(R.string.tts_error_on_error_unknown)
+                }
                 handleUtteranceError(utteranceId, msg)
             }
 
             override fun onError(utteranceId: String?, errorCode: Int) {
-                val msg = appContext.getString(
-                    R.string.tts_error_on_error_code,
-                    describeTtsErrorCode(errorCode),
-                    errorCode,
-                )
+                val current = _state.value
+                val codeLabel = describeTtsErrorCode(errorCode)
+                val msg = if (current.voiceMode == TtsVoiceMode.ONLINE) {
+                    appContext.getString(R.string.tts_error_online_failed, codeLabel, errorCode)
+                } else {
+                    appContext.getString(R.string.tts_error_on_error_code, codeLabel, errorCode)
+                }
                 handleUtteranceError(utteranceId, msg)
             }
         })
     }
 
     /**
-     * Re-checks installed offline Russian voices (e.g., when user returns from TTS settings).
+     * Re-checks installed Russian voices (e.g., when user returns from TTS settings).
+     * Never changes [TtsUiState.voiceMode].
      */
     fun refreshVoiceSelection() {
         if (!engineInitialized) {
@@ -200,10 +229,11 @@ class StreamingTtsManager(
             }
             return
         }
-        applyOfflineRussianVoiceSelection()
+        applyRussianVoiceSelection()
     }
 
-    private fun applyOfflineRussianVoiceSelection() {
+    private fun applyRussianVoiceSelection() {
+        val mode = _state.value.voiceMode
         val engine = tts ?: run {
             reportError(
                 availability = TtsAvailability.ENGINE_ERROR,
@@ -225,13 +255,19 @@ class StreamingTtsManager(
             .orEmpty()
 
         val voiceInfos = androidVoices.map { it.toTtsVoiceInfo() }
-        when (val result = selectOfflineRussianVoice(voiceInfos)) {
+        when (val result = selectRussianVoice(voiceInfos, mode)) {
             is VoiceSelectionResult.Missing -> {
-                val message = if (result.hasOnlyNetworkOrUninstalledRussian) {
-                    appContext.getString(R.string.tts_status_ru_offline_only_network)
-                } else {
-                    appContext.getString(R.string.tts_status_ru_missing)
+                val message = when (mode) {
+                    TtsVoiceMode.OFFLINE -> {
+                        if (result.hasOnlyNetworkOrUninstalledRussian) {
+                            appContext.getString(R.string.tts_status_ru_offline_only_network)
+                        } else {
+                            appContext.getString(R.string.tts_status_ru_missing)
+                        }
+                    }
+                    TtsVoiceMode.ONLINE -> appContext.getString(R.string.tts_status_online_ru_missing)
                 }
+                // Never switch voiceMode automatically on missing voices.
                 _state.update { current ->
                     current.copy(
                         availability = TtsAvailability.RUSSIAN_MISSING,
@@ -278,6 +314,7 @@ class StreamingTtsManager(
                         lastErrorMessage = null,
                         statusMessage = statusMessageForState(
                             enabled = current.enabled,
+                            voiceMode = current.voiceMode,
                             availability = TtsAvailability.READY,
                             isSpeaking = false,
                             lastErrorMessage = null,
@@ -329,6 +366,7 @@ class StreamingTtsManager(
                     isSpeaking = false,
                     statusMessage = statusMessageForState(
                         enabled = current.enabled,
+                        voiceMode = current.voiceMode,
                         availability = current.availability,
                         isSpeaking = false,
                         lastErrorMessage = current.lastErrorMessage,
@@ -340,17 +378,23 @@ class StreamingTtsManager(
 
     private fun statusMessageForState(
         enabled: Boolean,
+        voiceMode: TtsVoiceMode,
         availability: TtsAvailability,
         isSpeaking: Boolean,
         lastErrorMessage: String?,
     ): String {
         return when {
             availability == TtsAvailability.INITIALIZING -> appContext.getString(R.string.tts_status_initializing)
-            availability == TtsAvailability.RUSSIAN_MISSING -> lastErrorMessage ?: appContext.getString(R.string.tts_status_ru_missing)
+            availability == TtsAvailability.RUSSIAN_MISSING -> lastErrorMessage ?: if (voiceMode == TtsVoiceMode.ONLINE) {
+                appContext.getString(R.string.tts_status_online_ru_missing)
+            } else {
+                appContext.getString(R.string.tts_status_ru_missing)
+            }
             availability == TtsAvailability.ENGINE_ERROR -> lastErrorMessage ?: appContext.getString(R.string.tts_status_engine_error)
             !lastErrorMessage.isNullOrBlank() -> lastErrorMessage
             isSpeaking -> appContext.getString(R.string.tts_status_speaking)
             !enabled -> appContext.getString(R.string.tts_status_disabled)
+            voiceMode == TtsVoiceMode.ONLINE -> appContext.getString(R.string.tts_status_online_ready)
             else -> appContext.getString(R.string.tts_status_ready)
         }
     }
@@ -365,11 +409,42 @@ class StreamingTtsManager(
                 enabled = enabled,
                 statusMessage = statusMessageForState(
                     enabled = enabled,
+                    voiceMode = current.voiceMode,
                     availability = current.availability,
                     isSpeaking = if (!enabled) false else current.isSpeaking,
                     lastErrorMessage = current.lastErrorMessage,
                 ),
             )
+        }
+    }
+
+    fun setOnlineConsentAccepted(accepted: Boolean) {
+        prefs.edit().putBoolean(KEY_ONLINE_CONSENT_ACCEPTED, accepted).apply()
+        _state.update { it.copy(onlineConsentAccepted = accepted) }
+    }
+
+    fun setVoiceMode(mode: TtsVoiceMode) {
+        prefs.edit().putString(KEY_VOICE_MODE, mode.name).apply()
+        cancelQueue(clearError = true)
+        _state.update { current ->
+            current.copy(
+                voiceMode = mode,
+                lastErrorMessage = null,
+                statusMessage = if (engineInitialized) {
+                    current.statusMessage
+                } else {
+                    statusMessageForState(
+                        enabled = current.enabled,
+                        voiceMode = mode,
+                        availability = current.availability,
+                        isSpeaking = false,
+                        lastErrorMessage = null,
+                    )
+                },
+            )
+        }
+        if (engineInitialized) {
+            applyRussianVoiceSelection()
         }
     }
 
@@ -417,6 +492,7 @@ class StreamingTtsManager(
                             isSpeaking = false,
                             statusMessage = statusMessageForState(
                                 enabled = current.enabled,
+                                voiceMode = current.voiceMode,
                                 availability = current.availability,
                                 isSpeaking = false,
                                 lastErrorMessage = current.lastErrorMessage,
@@ -458,6 +534,7 @@ class StreamingTtsManager(
                 lastErrorMessage = nextError,
                 statusMessage = statusMessageForState(
                     enabled = current.enabled,
+                    voiceMode = current.voiceMode,
                     availability = current.availability,
                     isSpeaking = false,
                     lastErrorMessage = nextError,
@@ -467,11 +544,24 @@ class StreamingTtsManager(
     }
 
     /**
-     * Speaks a short test phrase using the current rate and pitch.
-     * Returns `false` if the offline Russian voice is unavailable or the TTS engine failed.
+     * Speaks a short test phrase using the current mode, rate, and pitch.
+     * Returns `false` if no valid Russian voice is ready or online voice lacks network.
      */
     fun speakTestPhrase(text: String, requestStartMs: Long = clockMs()): Boolean {
-        if (!_state.value.isRussianReady) {
+        val current = _state.value
+        if (!current.isRussianReady) {
+            return false
+        }
+        val onlineNetworkError = checkOnlineNetworkError(current)
+        if (onlineNetworkError != null) {
+            _state.update {
+                it.copy(
+                    isSpeaking = false,
+                    lastErrorMessage = onlineNetworkError,
+                    errorEventId = errorSeq.incrementAndGet(),
+                    statusMessage = onlineNetworkError,
+                )
+            }
             return false
         }
         val buffer = StreamSentenceBuffer()
@@ -483,10 +573,31 @@ class StreamingTtsManager(
         return true
     }
 
+    private fun checkOnlineNetworkError(state: TtsUiState): String? {
+        return evaluateOnlineNetworkAvailability(
+            mode = state.voiceMode,
+            selectedVoiceRequiresNetwork = state.selectedVoiceRequiresNetwork,
+            networkConnected = isNetworkAvailable(),
+        )?.let { appContext.getString(R.string.tts_error_online_no_network) }
+    }
+
     private suspend fun speakSentenceBlocking(sentence: String) {
         val current = _state.value
         val clean = sentence.trim().take(MAX_UTTERANCE_CHARS)
         if (clean.isEmpty() || !current.isRussianReady) return
+
+        val onlineNetworkError = checkOnlineNetworkError(current)
+        if (onlineNetworkError != null) {
+            _state.update {
+                it.copy(
+                    isSpeaking = false,
+                    lastErrorMessage = onlineNetworkError,
+                    errorEventId = errorSeq.incrementAndGet(),
+                    statusMessage = onlineNetworkError,
+                )
+            }
+            return
+        }
 
         val engine = tts ?: run {
             val msg = appContext.getString(R.string.tts_status_engine_error)
@@ -528,11 +639,12 @@ class StreamingTtsManager(
             done.await()
         } else {
             pendingUtterances.remove(utteranceId)
-            val msg = appContext.getString(
-                R.string.tts_error_speak_code,
-                describeTtsErrorCode(result),
-                result,
-            )
+            val codeLabel = describeTtsErrorCode(result)
+            val msg = if (current.voiceMode == TtsVoiceMode.ONLINE) {
+                appContext.getString(R.string.tts_error_online_failed, codeLabel, result)
+            } else {
+                appContext.getString(R.string.tts_error_speak_code, codeLabel, result)
+            }
             _state.update {
                 it.copy(
                     isSpeaking = false,
@@ -561,6 +673,8 @@ class StreamingTtsManager(
     companion object {
         private const val PREFS_NAME = "sovereign_shell_s_tts_prefs"
         private const val KEY_ENABLED = "tts_enabled"
+        private const val KEY_VOICE_MODE = "tts_voice_mode"
+        private const val KEY_ONLINE_CONSENT_ACCEPTED = "tts_online_consent_accepted"
         private const val KEY_SPEECH_RATE = "tts_speech_rate"
         private const val KEY_PITCH = "tts_pitch"
         private const val MAX_UTTERANCE_CHARS = 500
@@ -574,21 +688,50 @@ class StreamingTtsManager(
         const val MAX_PITCH = 1.8f
         const val DEFAULT_PITCH = 1.0f
 
+        fun parseVoiceMode(raw: String?): TtsVoiceMode {
+            return runCatching { TtsVoiceMode.valueOf(raw.orEmpty()) }
+                .getOrDefault(TtsVoiceMode.OFFLINE)
+        }
+
         fun evaluateRussianAvailability(langResult: Int): Boolean {
             return langResult >= TextToSpeech.LANG_AVAILABLE
         }
 
         /**
-         * Selects strictly an offline (`requiresNetwork == false`) and installed Russian voice.
-         * Prefers `ru-RU`, then higher quality, then lower latency.
+         * Returns a diagnostic key when an Online network voice cannot speak due to missing connectivity.
+         * Never requests switching back to Offline mode.
          */
-        fun selectOfflineRussianVoice(voices: Collection<TtsVoiceInfo>): VoiceSelectionResult {
+        fun evaluateOnlineNetworkAvailability(
+            mode: TtsVoiceMode,
+            selectedVoiceRequiresNetwork: Boolean?,
+            networkConnected: Boolean,
+        ): String? {
+            if (mode == TtsVoiceMode.ONLINE && selectedVoiceRequiresNetwork == true && !networkConnected) {
+                return "NO_NETWORK"
+            }
+            return null
+        }
+
+        /**
+         * Selects a Russian voice according to [mode]:
+         * - [TtsVoiceMode.OFFLINE]: strictly `!requiresNetwork && dataInstalled`.
+         * - [TtsVoiceMode.ONLINE]: allows Russian network voices (`requiresNetwork || dataInstalled`).
+         * Never falls back to English or switches [mode].
+         */
+        fun selectRussianVoice(
+            voices: Collection<TtsVoiceInfo>,
+            mode: TtsVoiceMode,
+        ): VoiceSelectionResult {
             val russianVoices = voices.filter { it.isRussian }
-            val offlineInstalled = russianVoices.filter { !it.requiresNetwork && it.dataInstalled }
-            val best = offlineInstalled.sortedWith(
+            val candidates = when (mode) {
+                TtsVoiceMode.OFFLINE -> russianVoices.filter { !it.requiresNetwork && it.dataInstalled }
+                TtsVoiceMode.ONLINE -> russianVoices.filter { it.requiresNetwork || it.dataInstalled }
+            }
+            val best = candidates.sortedWith(
                 compareByDescending<TtsVoiceInfo> { it.isRussiaRegion }
                     .thenByDescending { it.quality }
                     .thenBy { it.latency }
+                    .thenBy { it.requiresNetwork }
                     .thenBy { it.name },
             ).firstOrNull()
             return if (best != null) {
@@ -598,6 +741,10 @@ class StreamingTtsManager(
                     hasOnlyNetworkOrUninstalledRussian = russianVoices.isNotEmpty(),
                 )
             }
+        }
+
+        fun selectOfflineRussianVoice(voices: Collection<TtsVoiceInfo>): VoiceSelectionResult {
+            return selectRussianVoice(voices, TtsVoiceMode.OFFLINE)
         }
 
         fun describeTtsErrorCode(code: Int): String {
@@ -618,8 +765,18 @@ class StreamingTtsManager(
 
         fun clampPitch(pitch: Float): Float = pitch.coerceIn(MIN_PITCH, MAX_PITCH)
 
+        fun checkNetworkAvailable(context: Context): Boolean {
+            return runCatching {
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                    ?: return false
+                val activeNetwork = cm.activeNetwork ?: return false
+                val caps = cm.getNetworkCapabilities(activeNetwork) ?: return false
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            }.getOrDefault(false)
+        }
+
         /**
-         * Opens system Text-to-Speech settings so the user can download an offline Russian voice.
+         * Opens system Text-to-Speech settings so the user can install RHVoice or download an offline Russian voice.
          */
         fun openTtsSettings(context: Context): Result<Unit> = runCatching {
             val intent = Intent(ACTION_TTS_SETTINGS).apply {

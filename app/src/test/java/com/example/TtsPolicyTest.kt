@@ -2,7 +2,9 @@ package com.example
 
 import android.speech.tts.TextToSpeech
 import com.example.audio.StreamingTtsManager
+import com.example.audio.TtsUiState
 import com.example.audio.TtsVoiceInfo
+import com.example.audio.TtsVoiceMode
 import com.example.audio.VoiceSelectionResult
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -89,5 +91,72 @@ class TtsPolicyTest {
         assertEquals("ERROR_SYNTHESIS", StreamingTtsManager.describeTtsErrorCode(TextToSpeech.ERROR_SYNTHESIS))
         assertEquals("ERROR_OUTPUT", StreamingTtsManager.describeTtsErrorCode(TextToSpeech.ERROR_OUTPUT))
         assertEquals("ERROR_NOT_INSTALLED_YET", StreamingTtsManager.describeTtsErrorCode(TextToSpeech.ERROR_NOT_INSTALLED_YET))
+    }
+
+    @Test
+    fun defaultModeIsOfflineAndInvalidPrefsFallBackToOffline() {
+        assertEquals(TtsVoiceMode.OFFLINE, TtsUiState().voiceMode)
+        assertFalse(TtsUiState().isOnlineVoiceMode)
+        assertEquals(TtsVoiceMode.OFFLINE, StreamingTtsManager.parseVoiceMode(null))
+        assertEquals(TtsVoiceMode.OFFLINE, StreamingTtsManager.parseVoiceMode("UNKNOWN_VALUE"))
+        assertEquals(TtsVoiceMode.ONLINE, StreamingTtsManager.parseVoiceMode("ONLINE"))
+    }
+
+    @Test
+    fun onlineModeAllowsRussianNetworkVoicesButNeverEnglishFallback() {
+        val networkOnlyRussian = listOf(
+            TtsVoiceInfo("en-us-local", "en-US", requiresNetwork = false, dataInstalled = true, quality = 500),
+            TtsVoiceInfo("ru-ru-net", "ru-RU", requiresNetwork = true, dataInstalled = false, quality = 400, latency = 200),
+        )
+
+        // Item 4: Offline mode still refuses the network voice even when no offline Russian voice exists.
+        assertEquals(
+            VoiceSelectionResult.Missing(hasOnlyNetworkOrUninstalledRussian = true),
+            StreamingTtsManager.selectRussianVoice(networkOnlyRussian, TtsVoiceMode.OFFLINE),
+        )
+
+        // Item 3: Online mode allows the Russian network voice.
+        val onlineSelected = StreamingTtsManager.selectRussianVoice(networkOnlyRussian, TtsVoiceMode.ONLINE)
+        assertTrue(onlineSelected is VoiceSelectionResult.Selected)
+        val voice = (onlineSelected as VoiceSelectionResult.Selected).voice
+        assertEquals("ru-ru-net", voice.name)
+        assertTrue(voice.requiresNetwork)
+
+        // Still refuses English-only even in Online mode.
+        val englishOnly = listOf(
+            TtsVoiceInfo("en-us-local", "en-US", requiresNetwork = false, dataInstalled = true, quality = 500),
+        )
+        assertEquals(
+            VoiceSelectionResult.Missing(hasOnlyNetworkOrUninstalledRussian = false),
+            StreamingTtsManager.selectRussianVoice(englishOnly, TtsVoiceMode.ONLINE),
+        )
+    }
+
+    @Test
+    fun onlineModeDetectsMissingNetworkExplicitly() {
+        assertEquals(
+            "NO_NETWORK",
+            StreamingTtsManager.evaluateOnlineNetworkAvailability(
+                mode = TtsVoiceMode.ONLINE,
+                selectedVoiceRequiresNetwork = true,
+                networkConnected = false,
+            ),
+        )
+        assertEquals(
+            null,
+            StreamingTtsManager.evaluateOnlineNetworkAvailability(
+                mode = TtsVoiceMode.ONLINE,
+                selectedVoiceRequiresNetwork = true,
+                networkConnected = true,
+            ),
+        )
+        assertEquals(
+            null,
+            StreamingTtsManager.evaluateOnlineNetworkAvailability(
+                mode = TtsVoiceMode.ONLINE,
+                selectedVoiceRequiresNetwork = false,
+                networkConnected = false,
+            ),
+        )
     }
 }

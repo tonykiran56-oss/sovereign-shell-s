@@ -43,9 +43,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.outlined.ClearAll
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.WifiOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -59,6 +61,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -296,6 +299,7 @@ fun BenchmarkScreen(
         isGenerating = uiState.isGenerating,
         isSpeaking = uiState.ttsState.isSpeaking,
         isListening = uiState.sttState.isListening,
+        isOnlineVoiceMode = uiState.ttsState.isOnlineVoiceMode,
         canSend = !uiState.isGenerating && (uiState.isEngineLoaded || isQuickCommand),
         injectRagContext = uiState.injectRagContext,
         lastRagChunkCount = uiState.lastRagChunkCount,
@@ -311,6 +315,12 @@ fun BenchmarkScreen(
       )
     },
   ) { innerPadding ->
+    if (uiState.showOnlineTtsConsentDialog) {
+      OnlineVoiceConsentDialog(
+        onConfirm = viewModel::confirmEnableOnlineTts,
+        onDismiss = viewModel::cancelEnableOnlineTts,
+      )
+    }
     Box(
       modifier = Modifier
         .fillMaxSize()
@@ -382,6 +392,7 @@ fun BenchmarkScreen(
         TtsSectionCard(
           ttsState = uiState.ttsState,
           onToggleEnabled = viewModel::setTtsEnabled,
+          onSelectVoiceMode = viewModel::requestTtsVoiceMode,
           onRateChange = viewModel::setTtsSpeechRate,
           onPitchChange = viewModel::setTtsPitch,
           onTestVoice = viewModel::testTtsVoice,
@@ -649,11 +660,54 @@ private fun OutputBadge(
 }
 
 @Composable
+private fun OnlineVoiceConsentDialog(
+  onConfirm: () -> Unit,
+  onDismiss: () -> Unit,
+) {
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = {
+      Text(
+        text = stringResource(R.string.tts_online_consent_title),
+        style = MaterialTheme.typography.titleMedium,
+      )
+    },
+    text = {
+      Text(
+        text = stringResource(R.string.tts_online_consent_message),
+        style = MaterialTheme.typography.bodyMedium,
+      )
+    },
+    confirmButton = {
+      Button(
+        onClick = onConfirm,
+        modifier = Modifier
+          .height(48.dp)
+          .testTag("confirm_online_tts_button"),
+      ) {
+        Text(text = stringResource(R.string.btn_enable_online_tts))
+      }
+    },
+    dismissButton = {
+      TextButton(
+        onClick = onDismiss,
+        modifier = Modifier
+          .height(48.dp)
+          .testTag("cancel_online_tts_button"),
+      ) {
+        Text(text = stringResource(R.string.btn_cancel_online_tts))
+      }
+    },
+  )
+}
+
+@Composable
 private fun PromptComposerBar(
   promptText: String,
   isGenerating: Boolean,
   isSpeaking: Boolean,
   isListening: Boolean,
+  isOnlineVoiceMode: Boolean,
   canSend: Boolean,
   injectRagContext: Boolean,
   lastRagChunkCount: Int,
@@ -708,6 +762,34 @@ private fun PromptComposerBar(
             },
             modifier = Modifier.testTag("toggle_rag_chip"),
           )
+
+          if (isOnlineVoiceMode) {
+            Surface(
+              color = semantic.warningContainer,
+              shape = RoundedCornerShape(8.dp),
+              border = BorderStroke(1.dp, semantic.warning.copy(alpha = 0.5f)),
+              modifier = Modifier.testTag("online_voice_chat_badge"),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.Cloud,
+                  contentDescription = stringResource(R.string.cd_online_voice_badge),
+                  tint = semantic.warning,
+                  modifier = Modifier.size(14.dp),
+                )
+                Text(
+                  text = stringResource(R.string.tts_online_badge),
+                  style = MaterialTheme.typography.labelSmall,
+                  color = semantic.warning,
+                  maxLines = 1,
+                )
+              }
+            }
+          }
         }
         Row(
           modifier = Modifier.fillMaxWidth(),

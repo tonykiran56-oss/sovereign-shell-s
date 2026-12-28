@@ -22,6 +22,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -29,11 +30,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.audio.StreamingTtsManager
 import com.example.audio.TtsAvailability
 import com.example.audio.TtsUiState
+import com.example.audio.TtsVoiceMode
 import com.example.ui.theme.SovereignTheme
 import java.util.Locale
 
@@ -41,6 +44,7 @@ import java.util.Locale
 fun TtsSectionCard(
     ttsState: TtsUiState,
     onToggleEnabled: (Boolean) -> Unit,
+    onSelectVoiceMode: (TtsVoiceMode) -> Unit,
     onRateChange: (Float) -> Unit,
     onPitchChange: (Float) -> Unit,
     onTestVoice: () -> Unit,
@@ -120,6 +124,59 @@ fun TtsSectionCard(
                     onCheckedChange = onToggleEnabled,
                     modifier = Modifier.testTag("tts_enabled_switch"),
                 )
+            }
+
+            // Explicit Offline / Online voice mode selector (Online requires user consent).
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                listOf(
+                    TtsVoiceMode.OFFLINE to stringResource(R.string.tts_mode_offline),
+                    TtsVoiceMode.ONLINE to stringResource(R.string.tts_mode_online),
+                ).forEach { (mode, label) ->
+                    val selected = ttsState.voiceMode == mode
+                    val isOnlineSelected = selected && mode == TtsVoiceMode.ONLINE
+                    Surface(
+                        onClick = { onSelectVoiceMode(mode) },
+                        shape = RoundedCornerShape(10.dp),
+                        color = when {
+                            isOnlineSelected -> semantic.warningContainer
+                            selected -> MaterialTheme.colorScheme.primaryContainer
+                            else -> MaterialTheme.colorScheme.background
+                        },
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = when {
+                                isOnlineSelected -> semantic.warning
+                                selected -> MaterialTheme.colorScheme.primary
+                                else -> semantic.borderSubtle
+                            },
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("tts_mode_${mode.name.lowercase()}"),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                            modifier = Modifier.padding(horizontal = 8.dp),
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = when {
+                                    isOnlineSelected -> semantic.warning
+                                    selected -> MaterialTheme.colorScheme.primary
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
             }
 
             ttsState.statusMessage?.let { statusText ->

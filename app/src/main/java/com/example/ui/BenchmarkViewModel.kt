@@ -19,6 +19,7 @@ import com.example.audio.StreamingTtsManager
 import com.example.audio.SttPolicy
 import com.example.audio.SttUiState
 import com.example.audio.TtsUiState
+import com.example.audio.TtsVoiceMode
 import com.example.audio.VoiceSessionController
 import com.example.data.MemoryDatabaseHelper
 import com.example.data.ModelManager
@@ -62,6 +63,7 @@ data class BenchmarkUiState(
   val injectRagContext: Boolean = true,
   val lastRagChunkCount: Int = 0,
   val ttsState: TtsUiState = TtsUiState(),
+  val showOnlineTtsConsentDialog: Boolean = false,
   val sttState: SttUiState = SttUiState(),
   val isFlashlightOn: Boolean = false,
   val lastResponseFromQuickAction: Boolean = false,
@@ -482,6 +484,33 @@ class BenchmarkViewModel(
 
   fun setTtsEnabled(enabled: Boolean) {
     ttsManager.setEnabled(enabled)
+  }
+
+  fun requestTtsVoiceMode(mode: TtsVoiceMode) {
+    when (mode) {
+      TtsVoiceMode.OFFLINE -> {
+        _uiState.update { it.copy(showOnlineTtsConsentDialog = false) }
+        ttsManager.setVoiceMode(TtsVoiceMode.OFFLINE)
+      }
+      TtsVoiceMode.ONLINE -> {
+        if (ttsManager.state.value.onlineConsentAccepted) {
+          ttsManager.setVoiceMode(TtsVoiceMode.ONLINE)
+        } else {
+          // Require explicit user confirmation on first switch to Online mode.
+          _uiState.update { it.copy(showOnlineTtsConsentDialog = true) }
+        }
+      }
+    }
+  }
+
+  fun confirmEnableOnlineTts() {
+    ttsManager.setOnlineConsentAccepted(true)
+    ttsManager.setVoiceMode(TtsVoiceMode.ONLINE)
+    _uiState.update { it.copy(showOnlineTtsConsentDialog = false) }
+  }
+
+  fun cancelEnableOnlineTts() {
+    _uiState.update { it.copy(showOnlineTtsConsentDialog = false) }
   }
 
   fun setTtsSpeechRate(rate: Float) {
