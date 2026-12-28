@@ -1,11 +1,19 @@
 package com.example.ui
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -35,6 +43,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.outlined.ClearAll
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Button
@@ -51,9 +60,11 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -63,14 +74,21 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.audio.VoskAudioRecorder
 import com.example.model.ModelTransferState
+import com.example.model.SttEngine
 import com.example.ui.components.BackendSectionCard
 import com.example.ui.components.MetricsSectionCard
 import com.example.ui.components.ModelSectionCard
+import com.example.ui.components.SttSectionCard
 import com.example.ui.components.TtsSectionCard
 import com.example.ui.theme.SovereignTheme
+import kotlinx.coroutines.launch
 
 @Composable
 fun BenchmarkScreen(
@@ -80,16 +98,161 @@ fun BenchmarkScreen(
 ) {
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
   val context = LocalContext.current
+  val lifecycleOwner = LocalLifecycleOwner.current
+  val uiScope = rememberCoroutineScope()
   val snackbarHostState = remember { SnackbarHostState() }
   val scrollState = rememberScrollState()
 
   val reportCopiedMsg = stringResource(R.string.msg_report_copied)
+  val micDeniedMsg = stringResource(R.string.msg_mic_permission_denied)
+  val androidSttUnavailableMsg = stringResource(R.string.msg_android_stt_unavailable)
+  val voskRecorderFailedMsg = stringResource(R.string.msg_vosk_recorder_failed)
 
   val documentPickerLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.OpenDocument(),
   ) { uri ->
     if (uri != null) {
       viewModel.importModel(uri)
+    }
+  }
+
+  val speechRecognizer = remember {
+    if (SpeechRecognizer.isRecognitionAvailable(context)) {
+      SpeechRecognizer.createSpeechRecognizer(context)
+    } else {
+      null
+    }
+  }
+
+  val voskRecorder = remember {
+    VoskAudioRecorder(
+      scope = uiScope,
+      onRmsChanged = { rmsDb -> viewModel.updateVoiceRms(rmsDb) },
+      onFinished = { spoken ->
+        viewModel.setListening(false)
+        if (spoken.isNotBlank()) {
+          viewModel.appendRecognizedPromptText(spoken)
+        }
+      },
+    )
+  }
+
+  val stopMicImmediate: (Boolean) -> Unit = remember(speechRecognizer, voskRecorder) {
+    { discard ->
+      if (voskRecorder.isActive) {
+        voskRecorder.stop(discard = discard)
+      }
+      runCatching {
+        if (discard) speechRecognizer?.cancel() else speechRecognizer?.stopListening()
+      }
+      viewModel.setListening(false)
+    }
+  }
+
+  DisposableEffect(speechRecognizer) {
+    val listener = object : RecognitionListener {
+      override fun onReadyForSpeech(params: Bundle?) {}
+      override fun onBeginningOfSpeech() {}
+      override fun onRmsChanged(rmsdB: Float) {
+        viewModel.updateVoiceRms(rmsdB)
+      }
+      override fun onBufferReceived(buffer: ByteArray?) {}
+      override fun onEndOfSpeech() {
+        viewModel.setListening(false)
+      }
+      override fun onError(error: Int) {
+        viewModel.setListening(false)
+        if (error != SpeechRecognizer.ERROR_CLIENT &&
+          error != SpeechRecognizer.ERROR_NO_MATCH
+        ) {
+          viewModel.notifyMessage(context.getString(R.string.msg_android_stt_error, error))
+        }
+      }
+      override fun onResults(results: Bundle?) {
+        viewModel.setListening(false)
+        val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+        val spokenText = matches?.firstOrNull()?.trim()
+        if (!spokenText.isNullOrEmpty()) {
+          viewModel.appendRecognizedPromptText(spokenText)
+        }
+      }
+      override fun onPartialResults(partialResults: Bundle?) {}
+      override fun onEvent(eventType: Int, params: Bundle?) {}
+    }
+    speechRecognizer?.setRecognitionListener(listener)
+    onDispose {
+      speechRecognizer?.destroy()
+    }
+  }
+
+  DisposableEffect(lifecycleOwner, speechRecognizer, voskRecorder) {
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+        stopMicImmediate(true)
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose {
+      lifecycleOwner.lifecycle.removeObserver(observer)
+      voskRecorder.stop(discard = true)
+    }
+  }
+
+  val startSelectedStt: () -> Unit = {
+    if (uiState.sttState.selectedEngine == SttEngine.VOSK_OFFLINE) {
+      uiScope.launch {
+        // Explicit check: never fall back silently to Android STT when Vosk is unavailable.
+        val ready = viewModel.ensureVoskReadyForVoiceInput()
+        if (ready) {
+          val started = voskRecorder.start(autoStopAfterPhrase = true)
+          if (started) {
+            viewModel.setListening(true, rmsDb = 0.35f)
+          } else {
+            viewModel.notifyMessage(voskRecorderFailedMsg)
+          }
+        }
+      }
+    } else {
+      if (speechRecognizer == null) {
+        viewModel.notifyMessage(androidSttUnavailableMsg)
+      } else {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+          putExtra(
+            RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+            RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
+          )
+          putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU")
+          putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        }
+        viewModel.setListening(true, rmsDb = 0.4f)
+        speechRecognizer.startListening(intent)
+      }
+    }
+  }
+
+  val recordAudioPermissionLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.RequestPermission(),
+  ) { granted ->
+    if (granted) {
+      startSelectedStt()
+    } else {
+      viewModel.notifyMessage(micDeniedMsg)
+    }
+  }
+
+  val onMicClick: () -> Unit = {
+    if (uiState.sttState.isListening) {
+      stopMicImmediate(false)
+    } else {
+      val granted = ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.RECORD_AUDIO,
+      ) == PackageManager.PERMISSION_GRANTED
+      if (granted) {
+        startSelectedStt()
+      } else {
+        recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+      }
     }
   }
 
@@ -113,14 +276,19 @@ fun BenchmarkScreen(
         promptText = uiState.promptText,
         isGenerating = uiState.isGenerating,
         isSpeaking = uiState.ttsState.isSpeaking,
+        isListening = uiState.sttState.isListening,
         canSend = uiState.isEngineLoaded && !uiState.isGenerating,
         injectRagContext = uiState.injectRagContext,
         lastRagChunkCount = uiState.lastRagChunkCount,
         applyNavBarsPadding = respectSafeDrawingInsets,
         onToggleRag = viewModel::toggleInjectRagContext,
         onPromptChange = viewModel::updatePrompt,
+        onMicClick = onMicClick,
         onSend = viewModel::sendPrompt,
-        onStop = viewModel::stopGeneration,
+        onStop = {
+          stopMicImmediate(true)
+          viewModel.stopGeneration()
+        },
       )
     },
   ) { innerPadding ->
@@ -197,6 +365,14 @@ fun BenchmarkScreen(
           onRateChange = viewModel::setTtsSpeechRate,
           onPitchChange = viewModel::setTtsPitch,
           onTestVoice = viewModel::testTtsVoice,
+        )
+
+        SttSectionCard(
+          sttState = uiState.sttState,
+          onSelectEngine = viewModel::selectSttEngine,
+          onDownloadVosk = viewModel::downloadVoskModel,
+          onCancelVoskDownload = viewModel::cancelVoskDownload,
+          onDeleteVosk = viewModel::deleteVoskModel,
         )
 
         Spacer(Modifier.height(8.dp))
@@ -449,12 +625,14 @@ private fun PromptComposerBar(
   promptText: String,
   isGenerating: Boolean,
   isSpeaking: Boolean,
+  isListening: Boolean,
   canSend: Boolean,
   injectRagContext: Boolean,
   lastRagChunkCount: Int,
   applyNavBarsPadding: Boolean,
   onToggleRag: () -> Unit,
   onPromptChange: (String) -> Unit,
+  onMicClick: () -> Unit,
   onSend: () -> Unit,
   onStop: () -> Unit,
 ) {
@@ -503,27 +681,67 @@ private fun PromptComposerBar(
             modifier = Modifier.testTag("toggle_rag_chip"),
           )
         }
-        OutlinedTextField(
-          value = promptText,
-          onValueChange = onPromptChange,
-          placeholder = {
-            Text(
-              text = stringResource(R.string.prompt_placeholder),
-              style = MaterialTheme.typography.bodyMedium,
-            )
-          },
-          maxLines = 4,
-          modifier = Modifier
-            .fillMaxWidth()
-            .testTag("prompt_input"),
-          shape = MaterialTheme.shapes.medium,
-          colors = OutlinedTextFieldDefaults.colors(
-            focusedBorderColor = MaterialTheme.colorScheme.primary,
-            unfocusedBorderColor = MaterialTheme.colorScheme.outline,
-            focusedContainerColor = MaterialTheme.colorScheme.background,
-            unfocusedContainerColor = MaterialTheme.colorScheme.background,
-          ),
-        )
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          OutlinedTextField(
+            value = promptText,
+            onValueChange = onPromptChange,
+            placeholder = {
+              Text(
+                text = if (isListening) {
+                  stringResource(R.string.stt_status_listening)
+                } else {
+                  stringResource(R.string.prompt_placeholder)
+                },
+                style = MaterialTheme.typography.bodyMedium,
+              )
+            },
+            maxLines = 4,
+            modifier = Modifier
+              .weight(1f)
+              .testTag("prompt_input"),
+            shape = MaterialTheme.shapes.medium,
+            colors = OutlinedTextFieldDefaults.colors(
+              focusedBorderColor = MaterialTheme.colorScheme.primary,
+              unfocusedBorderColor = MaterialTheme.colorScheme.outline,
+              focusedContainerColor = MaterialTheme.colorScheme.background,
+              unfocusedContainerColor = MaterialTheme.colorScheme.background,
+            ),
+          )
+
+          Surface(
+            onClick = onMicClick,
+            shape = RoundedCornerShape(12.dp),
+            color = if (isListening) {
+              MaterialTheme.colorScheme.errorContainer
+            } else {
+              MaterialTheme.colorScheme.primaryContainer
+            },
+            border = BorderStroke(
+              1.dp,
+              if (isListening) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary.copy(alpha = 0.5f),
+            ),
+            modifier = Modifier
+              .size(48.dp)
+              .testTag("mic_button"),
+          ) {
+            Box(contentAlignment = Alignment.Center) {
+              Icon(
+                imageVector = Icons.Rounded.Mic,
+                contentDescription = stringResource(R.string.cd_mic_icon),
+                tint = if (isListening) {
+                  MaterialTheme.colorScheme.error
+                } else {
+                  MaterialTheme.colorScheme.primary
+                },
+                modifier = Modifier.size(22.dp),
+              )
+            }
+          }
+        }
 
         Row(
           modifier = Modifier.fillMaxWidth(),
@@ -551,10 +769,10 @@ private fun PromptComposerBar(
             )
           }
 
-          // Stop button is always visible and stops both generation and TTS speech.
+          // Stop button is always visible and stops generation, TTS speech, and microphone capture.
           Button(
             onClick = onStop,
-            enabled = isGenerating || isSpeaking,
+            enabled = isGenerating || isSpeaking || isListening,
             colors = ButtonDefaults.buttonColors(
               containerColor = MaterialTheme.colorScheme.error,
               contentColor = MaterialTheme.colorScheme.onError,

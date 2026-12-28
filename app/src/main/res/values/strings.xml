@@ -65,6 +65,24 @@
     <string name="cd_tts_icon">Озвучка ответов</string>
     <string name="cd_test_voice_icon">Проверить голос</string>
 
+    <string name="section_stt_title">Голосовой ввод (STT)</string>
+    <string name="stt_engine_android">Android STT</string>
+    <string name="stt_engine_vosk">Vosk Offline</string>
+    <string name="stt_status_listening">Слушаю…</string>
+    <string name="stt_vosk_model_title">Модель Vosk Small RU 0.22 (~45 МБ)</string>
+    <string name="stt_vosk_installed">Установлена (am + conf)</string>
+    <string name="stt_vosk_not_installed">Не скачана</string>
+    <string name="stt_vosk_sha_label">SHA-256: %1$s…</string>
+    <string name="btn_download_vosk">Скачать Vosk RU (~45 МБ)</string>
+    <string name="btn_cancel_vosk">Отмена</string>
+    <string name="btn_delete_vosk">Удалить модель Vosk</string>
+    <string name="msg_mic_permission_denied">Нужен доступ к микрофону для голосового ввода.</string>
+    <string name="msg_android_stt_unavailable">Распознавание речи недоступно на этом устройстве.</string>
+    <string name="msg_android_stt_error">Ошибка распознавания речи (%1$d)</string>
+    <string name="msg_vosk_recorder_failed">Не удалось инициализировать AudioRecord (16 кГц, моно).</string>
+    <string name="cd_mic_icon">Голосовой ввод</string>
+    <string name="cd_stt_icon">Настройки распознавания речи</string>
+
     <string name="section_output_title">Ответ (поток)</string>
     <string name="output_placeholder">Введите запрос ниже и нажмите «Отправить». Ответ появится потоком.</string>
     <string name="output_stopped_badge">Остановлено пользователем</string>

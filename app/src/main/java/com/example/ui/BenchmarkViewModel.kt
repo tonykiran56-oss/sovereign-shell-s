@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
@@ -10,6 +11,8 @@ import com.example.BuildConfig
 import com.example.R
 import com.example.audio.StreamSentenceBuffer
 import com.example.audio.StreamingTtsManager
+import com.example.audio.SttPolicy
+import com.example.audio.SttUiState
 import com.example.audio.TtsUiState
 import com.example.data.MemoryDatabaseHelper
 import com.example.data.ModelManager
@@ -21,10 +24,14 @@ import com.example.model.BenchmarkMetrics
 import com.example.model.BenchmarkReportFormatter
 import com.example.model.ComputeBackend
 import com.example.model.DeviceInfo
+import com.example.model.DownloadProgressState
 import com.example.model.EngineState
 import com.example.model.LocalModelInfo
 import com.example.model.ModelSpec
 import com.example.model.ModelTransferState
+import com.example.model.SttEngine
+import com.example.nativebridge.VoskSttEngine
+import com.example.storage.VoskModelManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -47,6 +54,7 @@ data class BenchmarkUiState(
   val injectRagContext: Boolean = true,
   val lastRagChunkCount: Int = 0,
   val ttsState: TtsUiState = TtsUiState(),
+  val sttState: SttUiState = SttUiState(),
   val metrics: BenchmarkMetrics = BenchmarkMetrics(),
   val lastErrorText: String? = null,
   val transientMessage: String? = null,
@@ -72,6 +80,7 @@ class BenchmarkViewModel(
   private val memoryDb = MemoryDatabaseHelper(application.applicationContext)
   private val llmEngine: LlmEngine = LiteRtEngine(application.applicationContext)
   private val ttsManager = StreamingTtsManager(application.applicationContext, viewModelScope)
+  private val sttPrefs = application.applicationContext.getSharedPreferences(STT_PREFS_NAME, Context.MODE_PRIVATE)
 
   private val deviceInfo = DeviceInfo(
     manufacturer = Build.MANUFACTURER.orEmpty(),
@@ -87,6 +96,7 @@ class BenchmarkViewModel(
       localModel = modelManager.inspectLocalModel(),
       availableStorageBytes = modelManager.getAvailableStorageBytes(),
       ttsState = ttsManager.state.value,
+      sttState = readInitialSttState(application),
     ),
   )
   val uiState: StateFlow<BenchmarkUiState> = _uiState.asStateFlow()
@@ -94,12 +104,53 @@ class BenchmarkViewModel(
   private var transferJob: Job? = null
   private var engineLoadJob: Job? = null
   private var generationJob: Job? = null
+  private var voskDownloadJob: Job? = null
 
   init {
     viewModelScope.launch {
       ttsManager.state.collect { ttsSnapshot ->
         _uiState.update { it.copy(ttsState = ttsSnapshot) }
       }
+    }
+    viewModelScope.launch {
+      refreshVoskStateAndPreload()
+    }
+  }
+
+  private fun readInitialSttState(app: Application): SttUiState {
+    val savedEngineName = sttPrefs.getString(KEY_STT_ENGINE, SttEngine.ANDROID_SPEECH.name)
+    val savedEngine = runCatching { SttEngine.valueOf(savedEngineName ?: "") }
+      .getOrDefault(SttEngine.ANDROID_SPEECH)
+    val savedSha = sttPrefs.getString(KEY_VOSK_SHA256, null)
+    val installDir = VoskModelManager.getInstallDir(app)
+    val installed = VoskModelManager.isModelInstalled(installDir)
+    return SttUiState(
+      selectedEngine = savedEngine,
+      voskModelInstalled = installed,
+      voskModelInstallPath = installDir.absolutePath,
+      voskVerifiedSha256 = savedSha,
+    )
+  }
+
+  private suspend fun refreshVoskStateAndPreload() = withContext(Dispatchers.IO) {
+    val app = getApplication<Application>()
+    val dir = VoskModelManager.getInstallDir(app)
+    val installed = VoskModelManager.isModelInstalled(dir)
+    val caps = VoskSttEngine.getCapabilities()
+    val updatedCaps = if (installed && caps.jniLoaded && caps.voskLinked && !caps.modelLoaded) {
+      VoskSttEngine.loadModel(dir.absolutePath, 16000f)
+      VoskSttEngine.getCapabilities()
+    } else {
+      caps
+    }
+    _uiState.update { state ->
+      state.copy(
+        sttState = state.sttState.copy(
+          voskModelInstalled = installed,
+          voskModelInstallPath = dir.absolutePath,
+          voskCapabilities = updatedCaps,
+        ),
+      )
     }
   }
 
@@ -418,6 +469,209 @@ class BenchmarkViewModel(
     }
   }
 
+  fun selectSttEngine(engine: SttEngine) {
+    sttPrefs.edit().putString(KEY_STT_ENGINE, engine.name).apply()
+    val current = _uiState.value.sttState
+    val reason = if (engine == SttEngine.VOSK_OFFLINE) {
+      SttPolicy.resolveVoskAvailabilityReason(
+        modelInstalled = current.voskModelInstalled,
+        capabilities = current.voskCapabilities,
+      )
+    } else {
+      null
+    }
+    _uiState.update { state ->
+      state.copy(
+        sttState = state.sttState.copy(
+          selectedEngine = engine,
+          errorMessage = reason,
+          statusMessage = if (engine == SttEngine.VOSK_OFFLINE && reason == null) {
+            "Vosk RU готов к офлайн-работе"
+          } else {
+            null
+          },
+        ),
+        transientMessage = reason,
+      )
+    }
+  }
+
+  fun downloadVoskModel() {
+    if (voskDownloadJob?.isActive == true) return
+    val app = getApplication<Application>()
+    voskDownloadJob = viewModelScope.launch {
+      val result = VoskModelManager.downloadAndInstall(app) { progress ->
+        _uiState.update { state ->
+          state.copy(sttState = state.sttState.copy(voskDownloadState = progress))
+        }
+      }
+      result.fold(
+        onSuccess = { sha256 ->
+          sttPrefs.edit().putString(KEY_VOSK_SHA256, sha256).apply()
+          val dir = VoskModelManager.getInstallDir(app)
+          val installed = VoskModelManager.isModelInstalled(dir)
+          val caps = VoskSttEngine.getCapabilities()
+          val loaded = if (installed && caps.jniLoaded && caps.voskLinked) {
+            withContext(Dispatchers.IO) {
+              VoskSttEngine.loadModel(dir.absolutePath, 16000f)
+            }
+          } else {
+            false
+          }
+          val updatedCaps = VoskSttEngine.getCapabilities()
+          val message = if (loaded) {
+            "Vosk RU установлен и готов к офлайн-работе"
+          } else {
+            "Vosk RU установлен (SHA-256 подтверждён)"
+          }
+          _uiState.update { state ->
+            state.copy(
+              sttState = state.sttState.copy(
+                voskModelInstalled = installed,
+                voskModelInstallPath = dir.absolutePath,
+                voskVerifiedSha256 = sha256,
+                voskCapabilities = updatedCaps,
+                errorMessage = if (state.sttState.selectedEngine == SttEngine.VOSK_OFFLINE) {
+                  SttPolicy.resolveVoskAvailabilityReason(installed, updatedCaps)
+                } else {
+                  null
+                },
+                statusMessage = message,
+              ),
+              transientMessage = message,
+            )
+          }
+        },
+        onFailure = { err ->
+          val statusText = if (err is CancellationException) {
+            "Загрузка отменена"
+          } else {
+            "Ошибка: ${err.message}"
+          }
+          _uiState.update { state ->
+            state.copy(
+              sttState = state.sttState.copy(
+                voskDownloadState = DownloadProgressState(
+                  modelId = VoskModelManager.VOSK_MODEL_ID,
+                  bytesRead = 0L,
+                  totalBytes = 0L,
+                  statusText = statusText,
+                  isRunning = false,
+                  isError = err !is CancellationException,
+                ),
+                errorMessage = if (err is CancellationException) null else statusText,
+              ),
+              transientMessage = statusText,
+            )
+          }
+        },
+      )
+    }
+  }
+
+  fun cancelVoskDownload() {
+    voskDownloadJob?.cancel()
+    voskDownloadJob = null
+    _uiState.update { state ->
+      state.copy(
+        sttState = state.sttState.copy(
+          voskDownloadState = DownloadProgressState(
+            modelId = VoskModelManager.VOSK_MODEL_ID,
+            bytesRead = 0L,
+            totalBytes = 0L,
+            statusText = "Загрузка отменена",
+            isRunning = false,
+          ),
+        ),
+      )
+    }
+  }
+
+  fun deleteVoskModel() {
+    cancelVoskDownload()
+    val app = getApplication<Application>()
+    viewModelScope.launch {
+      withContext(Dispatchers.IO) {
+        VoskSttEngine.unload()
+        VoskModelManager.deleteInstalledModel(app)
+      }
+      sttPrefs.edit().remove(KEY_VOSK_SHA256).apply()
+      val updatedCaps = VoskSttEngine.getCapabilities()
+      val msg = "Модель Vosk удалена. Автопереключение на Android STT отключено."
+      _uiState.update { state ->
+        state.copy(
+          sttState = state.sttState.copy(
+            voskModelInstalled = false,
+            voskDownloadState = null,
+            voskVerifiedSha256 = null,
+            voskCapabilities = updatedCaps,
+            errorMessage = if (state.sttState.selectedEngine == SttEngine.VOSK_OFFLINE) {
+              SttPolicy.resolveVoskAvailabilityReason(false, updatedCaps)
+            } else {
+              null
+            },
+            statusMessage = msg,
+          ),
+          transientMessage = msg,
+        )
+      }
+    }
+  }
+
+  suspend fun ensureVoskReadyForVoiceInput(): Boolean = withContext(Dispatchers.IO) {
+    val app = getApplication<Application>()
+    val dir = VoskModelManager.getInstallDir(app)
+    val installed = VoskModelManager.isModelInstalled(dir)
+    val currentCaps = VoskSttEngine.getCapabilities()
+    val refreshedCaps = if (installed && currentCaps.jniLoaded && currentCaps.voskLinked) {
+      if (currentCaps.modelLoaded && currentCaps.loadedModelPath == dir.absolutePath) {
+        currentCaps
+      } else {
+        VoskSttEngine.loadModel(dir.absolutePath, 16000f)
+        VoskSttEngine.getCapabilities()
+      }
+    } else {
+      currentCaps
+    }
+    val reason = SttPolicy.resolveVoskAvailabilityReason(installed, refreshedCaps)
+    _uiState.update { state ->
+      state.copy(
+        sttState = state.sttState.copy(
+          voskModelInstalled = installed,
+          voskModelInstallPath = dir.absolutePath,
+          voskCapabilities = refreshedCaps,
+          errorMessage = reason,
+        ),
+        transientMessage = reason,
+      )
+    }
+    reason == null
+  }
+
+  fun setListening(listening: Boolean, rmsDb: Float = 0f) {
+    _uiState.update { state ->
+      state.copy(
+        sttState = state.sttState.copy(
+          isListening = listening,
+          voiceRmsDb = if (listening) rmsDb else 0f,
+          errorMessage = if (listening) null else state.sttState.errorMessage,
+        ),
+      )
+    }
+  }
+
+  fun updateVoiceRms(rmsDb: Float) {
+    _uiState.update { state ->
+      state.copy(sttState = state.sttState.copy(voiceRmsDb = rmsDb))
+    }
+  }
+
+  fun appendRecognizedPromptText(recognized: String) {
+    _uiState.update { state ->
+      state.copy(promptText = SttPolicy.appendRecognizedText(state.promptText, recognized))
+    }
+  }
+
   fun clearOutput() {
     if (_uiState.value.isGenerating) return
     _uiState.update { state ->
@@ -588,6 +842,9 @@ class BenchmarkViewModel(
     llmEngine.cancel()
     generationJob?.cancel()
     ttsManager.cancelQueue()
+    if (_uiState.value.sttState.isListening) {
+      setListening(false)
+    }
   }
 
   fun buildDiagnosticReport(): String {
@@ -623,9 +880,11 @@ class BenchmarkViewModel(
   override fun onCleared() {
     transferJob?.cancel()
     engineLoadJob?.cancel()
+    voskDownloadJob?.cancel()
     llmEngine.cancel()
     generationJob?.cancel()
     ttsManager.shutdown()
+    VoskSttEngine.unload()
     memoryDb.close()
     // Best-effort async close without blocking main thread.
     val engineRef = llmEngine
@@ -633,5 +892,11 @@ class BenchmarkViewModel(
       engineRef.close()
     }
     super.onCleared()
+  }
+
+  companion object {
+    private const val STT_PREFS_NAME = "sovereign_shell_s_stt_prefs"
+    private const val KEY_STT_ENGINE = "stt_engine"
+    private const val KEY_VOSK_SHA256 = "vosk_verified_sha256"
   }
 }

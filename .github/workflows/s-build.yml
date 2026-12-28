@@ -23,6 +23,64 @@ jobs:
       - name: Accept Android SDK licenses
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
 
+      - name: Install NDK and CMake
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "cmake;3.22.1" "ndk;27.0.12077973"
+
+      - name: Fetch Vosk native SDK for offline STT JNI
+        run: |
+          VOSK_DIR="app/src/main/cpp/third_party/vosk"
+          mkdir -p "$VOSK_DIR/include" "$VOSK_DIR/jni" "app/src/main/jniLibs/arm64-v8a"
+          if [ ! -f "$VOSK_DIR/jni/arm64-v8a/libvosk.so" ] && [ ! -f "app/src/main/jniLibs/arm64-v8a/libvosk.so" ]; then
+            rm -rf /tmp/vosk && mkdir -p /tmp/vosk/unpacked
+            AAR_OK=0
+            for VER in 0.3.75 0.3.47; do
+              URL="https://repo1.maven.org/maven2/com/alphacephei/vosk-android/${VER}/vosk-android-${VER}.aar"
+              HTTP_CODE=$(curl -sSL --retry 3 --retry-all-errors -w "%{http_code}" -o /tmp/vosk/vosk.aar "$URL" || echo "000")
+              echo "Vosk AAR ${VER} HTTP status: ${HTTP_CODE}"
+              if [ "$HTTP_CODE" = "200" ] && unzip -tq /tmp/vosk/vosk.aar >/dev/null 2>&1; then
+                AAR_OK=1
+                break
+              fi
+              rm -f /tmp/vosk/vosk.aar
+            done
+            if [ "$AAR_OK" = "1" ]; then
+              unzip -oq /tmp/vosk/vosk.aar -d /tmp/vosk/unpacked
+              if [ -d /tmp/vosk/unpacked/jni ]; then
+                cp -r /tmp/vosk/unpacked/jni/* "$VOSK_DIR/jni/"
+              fi
+              if [ -f "$VOSK_DIR/jni/arm64-v8a/libvosk.so" ]; then
+                cp -f "$VOSK_DIR/jni/arm64-v8a/libvosk.so" "app/src/main/jniLibs/arm64-v8a/libvosk.so"
+              fi
+              if [ -f "$VOSK_DIR/jni/x86_64/libvosk.so" ]; then
+                mkdir -p "app/src/main/jniLibs/x86_64"
+                cp -f "$VOSK_DIR/jni/x86_64/libvosk.so" "app/src/main/jniLibs/x86_64/libvosk.so"
+              fi
+            else
+              echo "::error::Could not download vosk-android AAR"
+              exit 1
+            fi
+          fi
+          if [ ! -f "$VOSK_DIR/include/vosk_api.h" ]; then
+            for HURL in \
+              "https://raw.githubusercontent.com/alphacep/vosk-api/master/src/vosk_api.h" \
+              "https://raw.githubusercontent.com/alphacephei/vosk-api/master/src/vosk_api.h"; do
+              HTTP_CODE=$(curl -sSL -w "%{http_code}" -o "$VOSK_DIR/include/vosk_api.h.tmp" "$HURL" || echo "000")
+              echo "vosk_api.h HTTP status: ${HTTP_CODE} (${HURL})"
+              if [ "$HTTP_CODE" = "200" ] && grep -q "vosk_model_new" "$VOSK_DIR/include/vosk_api.h.tmp"; then
+                mv "$VOSK_DIR/include/vosk_api.h.tmp" "$VOSK_DIR/include/vosk_api.h"
+                break
+              fi
+              rm -f "$VOSK_DIR/include/vosk_api.h.tmp"
+            done
+          fi
+          if [ -f "$VOSK_DIR/include/vosk_api.h" ] && [ -f "app/src/main/jniLibs/arm64-v8a/libvosk.so" ]; then
+            echo "Vosk SDK ready: header + arm64-v8a/libvosk.so verified."
+          else
+            echo "::error::Vosk SDK incomplete (header or libvosk.so missing)"
+            exit 1
+          fi
+
       # один и тот же ключ между сборками, чтобы APK обновлялся без удаления приложения
       - name: Restore debug keystore
         uses: actions/cache@v4
@@ -38,6 +96,13 @@ jobs:
 
       - name: Build debug APK
         run: gradle testDebugUnitTest assembleDebug
+
+      - name: Verify Vosk is inside the APK
+        run: |
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          unzip -l "$APK" | grep 'lib/arm64-v8a/libvosk.so'
+          unzip -p "$APK" lib/arm64-v8a/libsovereign_vosk.so > /tmp/sv.so
+          readelf -d /tmp/sv.so | grep -F '[libvosk.so]' || { echo "::error::libsovereign_vosk.so is not linked to libvosk.so"; exit 1; }
 
       - uses: actions/upload-artifact@v4
         with:

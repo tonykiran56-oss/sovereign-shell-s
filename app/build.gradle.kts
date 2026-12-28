@@ -10,6 +10,7 @@ plugins {
 android {
   namespace = "com.example"
   compileSdk { version = release(37) { minorApiLevel = 0 } }
+  ndkVersion = "27.0.12077973"
 
   defaultConfig {
     applicationId = "com.sovereignshell.s"
@@ -22,7 +23,21 @@ android {
       abiFilters += listOf("arm64-v8a")
     }
 
+    externalNativeBuild {
+      cmake {
+        cppFlags += "-std=c++17"
+        abiFilters += listOf("arm64-v8a")
+      }
+    }
+
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+  }
+
+  externalNativeBuild {
+    cmake {
+      path = file("src/main/cpp/CMakeLists.txt")
+      version = "3.22.1"
+    }
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
