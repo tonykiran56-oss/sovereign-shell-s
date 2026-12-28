@@ -1,6 +1,15 @@
 <resources>
     <string name="app_name">Sovereign Shell S</string>
-    <string name="stage_badge">Этап 1 · Замер</string>
+    <string name="stage_badge">Чат · LiteRT-LM</string>
+    <string name="section_chat_modes_title">Режим чата</string>
+    <string name="chat_mode_model_label">Модель режима</string>
+    <string name="chat_mode_generating_lock">Переключение режима недоступно во время генерации.</string>
+    <string name="chat_mode_loading_model">Загрузка модели %1$s (%2$s)…</string>
+    <string name="chat_mode_missing_model_hint">Модель %1$s не скачана (%2$s).</string>
+    <string name="btn_download_with_size">Скачать (%1$s)</string>
+    <string name="metrics_toggle_show">Показать показатели</string>
+    <string name="metrics_toggle_hide">Скрыть показатели</string>
+    <string name="model_status_downloaded">Скачана</string>
     <string name="status_offline">Офлайн</string>
     <string name="status_network_download">Сеть: скачивание</string>
     <string name="status_verifying">Проверка SHA256</string>

@@ -12,6 +12,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
@@ -44,6 +45,8 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.outlined.ClearAll
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.WifiOff
@@ -66,8 +69,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -87,6 +93,7 @@ import com.example.audio.VoskAudioRecorder
 import com.example.model.ModelTransferState
 import com.example.model.SttEngine
 import com.example.ui.components.BackendSectionCard
+import com.example.ui.components.ChatModeSectionCard
 import com.example.ui.components.MetricsSectionCard
 import com.example.ui.components.ModelSectionCard
 import com.example.ui.components.SttSectionCard
@@ -107,6 +114,7 @@ fun BenchmarkScreen(
   val uiScope = rememberCoroutineScope()
   val snackbarHostState = remember { SnackbarHostState() }
   val scrollState = rememberScrollState()
+  var showMetrics by rememberSaveable { mutableStateOf(false) }
 
   val reportCopiedMsg = stringResource(R.string.msg_report_copied)
   val micDeniedMsg = stringResource(R.string.msg_mic_permission_denied)
@@ -349,6 +357,19 @@ fun BenchmarkScreen(
           isNetworkActive = isNetworkActive,
         )
 
+        ChatModeSectionCard(
+          catalog = uiState.modelCatalog,
+          activeMode = uiState.activeMode,
+          modeModelAssignments = uiState.modeModelAssignments,
+          localModelsById = uiState.localModelsById,
+          engineState = uiState.engineState,
+          isGenerating = uiState.isGenerating,
+          isTransferring = uiState.isTransferring,
+          onSelectMode = viewModel::selectChatMode,
+          onAssignModel = viewModel::assignModelToCurrentMode,
+          onDownloadActiveModel = { viewModel.startOrResumeDownload(false) },
+        )
+
         ModelSectionCard(
           modelSpec = uiState.modelSpec,
           localModel = uiState.localModel,
@@ -371,15 +392,62 @@ fun BenchmarkScreen(
           onSwitchToCpu = viewModel::switchToCpuAndLoad,
         )
 
-        MetricsSectionCard(
-          metrics = uiState.metrics,
-          onCopyReport = {
-            val report = viewModel.buildDiagnosticReport()
-            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("Sovereign Shell S Report", report))
-            viewModel.notifyMessage(reportCopiedMsg)
-          },
-        )
+        Column(
+          modifier = Modifier.fillMaxWidth(),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          val semantic = SovereignTheme.semanticColors
+          Surface(
+            onClick = { showMetrics = !showMetrics },
+            shape = MaterialTheme.shapes.large,
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, semantic.borderSubtle),
+            modifier = Modifier
+              .fillMaxWidth()
+              .heightIn(min = 48.dp)
+              .testTag("toggle_metrics_button"),
+          ) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              Text(
+                text = if (showMetrics) {
+                  stringResource(R.string.metrics_toggle_hide)
+                } else {
+                  stringResource(R.string.metrics_toggle_show)
+                },
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              Icon(
+                imageVector = if (showMetrics) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                contentDescription = if (showMetrics) {
+                  stringResource(R.string.metrics_toggle_hide)
+                } else {
+                  stringResource(R.string.metrics_toggle_show)
+                },
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(22.dp),
+              )
+            }
+          }
+
+          AnimatedVisibility(visible = showMetrics) {
+            MetricsSectionCard(
+              metrics = uiState.metrics,
+              onCopyReport = {
+                val report = viewModel.buildDiagnosticReport()
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("Sovereign Shell S Report", report))
+                viewModel.notifyMessage(reportCopiedMsg)
+              },
+            )
+          }
+        }
 
         OutputConsoleCard(
           responseText = uiState.responseText,

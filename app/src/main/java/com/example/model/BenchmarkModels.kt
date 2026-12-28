@@ -3,6 +3,7 @@ package com.example.model
 import java.util.Locale
 
 data class ModelSpec(
+  val id: String = "gemma-4-e2b-it",
   val displayName: String,
   val fileName: String,
   val downloadUrl: String,
@@ -12,6 +13,7 @@ data class ModelSpec(
 ) {
   companion object {
     val GEMMA_4_E2B_IT = ModelSpec(
+      id = "gemma-4-e2b-it",
       displayName = "Gemma 4 E2B IT",
       fileName = "gemma-4-E2B-it.litertlm",
       downloadUrl = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/2d74ac41a33d7da82f39f7d5720a04c68514a103/gemma-4-E2B-it.litertlm",
@@ -19,6 +21,32 @@ data class ModelSpec(
       expectedSha256 = "181938105e0eefd105961417e8da75903eacda102c4fce9ce90f50b97139a63c",
       license = "Apache-2.0",
     )
+
+    val QWEN_3_5_0_8B = ModelSpec(
+      id = "qwen-3.5-0.8b",
+      displayName = "Qwen 3.5 0.8B",
+      fileName = "Qwen3.5-0.8B_mixed48_h1024.litertlm",
+      downloadUrl = "https://huggingface.co/litert-community/Qwen3.5-0.8B/resolve/main/Qwen3.5-0.8B_mixed48_h1024.litertlm",
+      expectedSizeBytes = 486_539_264L,
+      expectedSha256 = "61c65dbcaa86461184df1b60a82941c5d3e65fb535411d1b2192ccf222e98b35",
+      license = "Apache-2.0",
+    )
+
+    val DEFAULT_CATALOG: List<ModelSpec> = listOf(GEMMA_4_E2B_IT, QWEN_3_5_0_8B)
+  }
+}
+
+enum class ChatMode(
+  val label: String,
+  val defaultModelId: String,
+) {
+  CHAT("Чат", ModelSpec.QWEN_3_5_0_8B.id),
+  REASONING("Рассуждения", ModelSpec.GEMMA_4_E2B_IT.id),
+  CODE("Код", ModelSpec.GEMMA_4_E2B_IT.id),
+  ;
+
+  companion object {
+    fun defaultAssignments(): Map<ChatMode, String> = entries.associateWith { it.defaultModelId }
   }
 }
 

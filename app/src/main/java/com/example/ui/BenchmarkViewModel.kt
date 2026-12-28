@@ -22,6 +22,7 @@ import com.example.audio.TtsUiState
 import com.example.audio.TtsVoiceMode
 import com.example.audio.VoiceSessionController
 import com.example.data.MemoryDatabaseHelper
+import com.example.data.ModelCatalog
 import com.example.data.ModelManager
 import com.example.data.TransferEvent
 import com.example.engine.EngineLoadException
@@ -29,6 +30,7 @@ import com.example.engine.LiteRtEngine
 import com.example.engine.LlmEngine
 import com.example.model.BenchmarkMetrics
 import com.example.model.BenchmarkReportFormatter
+import com.example.model.ChatMode
 import com.example.model.ComputeBackend
 import com.example.model.DeviceInfo
 import com.example.model.DownloadProgressState
@@ -52,8 +54,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 data class BenchmarkUiState(
-  val modelSpec: ModelSpec = ModelSpec.GEMMA_4_E2B_IT,
-  val localModel: LocalModelInfo = LocalModelInfo(),
+  val modelCatalog: List<ModelSpec> = ModelSpec.DEFAULT_CATALOG,
+  val activeMode: ChatMode = ChatMode.CHAT,
+  val modeModelAssignments: Map<ChatMode, String> = ChatMode.defaultAssignments(),
+  val modelSpec: ModelSpec = ModelSpec.QWEN_3_5_0_8B,
+  val localModel: LocalModelInfo = LocalModelInfo(fileName = ModelSpec.QWEN_3_5_0_8B.fileName),
+  val localModelsById: Map<String, LocalModelInfo> = emptyMap(),
+  val loadedModelId: String? = null,
   val availableStorageBytes: Long = 0L,
   val transferState: ModelTransferState = ModelTransferState.Idle,
   val selectedBackend: ComputeBackend = ComputeBackend.CPU,
@@ -88,7 +95,11 @@ class BenchmarkViewModel(
   application: Application,
 ) : AndroidViewModel(application) {
 
-  private val modelManager = ModelManager(application.applicationContext)
+  private val modelCatalog: List<ModelSpec> = ModelCatalog.loadFromAssets(application.applicationContext)
+  private val modelManagers: Map<String, ModelManager> = modelCatalog.associate { spec ->
+    spec.id to ModelManager(application.applicationContext, spec)
+  }
+  private val modePrefs = application.applicationContext.getSharedPreferences(MODE_PREFS_NAME, Context.MODE_PRIVATE)
   private val memoryDb = MemoryDatabaseHelper(application.applicationContext)
   private val llmEngine: LlmEngine = LiteRtEngine(application.applicationContext)
   private val ttsManager = StreamingTtsManager(application.applicationContext, viewModelScope)
@@ -104,10 +115,23 @@ class BenchmarkViewModel(
     appVersion = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
   )
 
+  private val initialMode = readInitialActiveMode()
+  private val initialAssignments = readInitialModeAssignments()
+  private val initialSpec = resolveModelSpec(initialMode, initialAssignments)
+  private val initialLocalModels = inspectAllModels()
+
   private val _uiState = MutableStateFlow(
     BenchmarkUiState(
-      localModel = modelManager.inspectLocalModel(),
-      availableStorageBytes = modelManager.getAvailableStorageBytes(),
+      modelCatalog = modelCatalog,
+      activeMode = initialMode,
+      modeModelAssignments = initialAssignments,
+      modelSpec = initialSpec,
+      localModel = initialLocalModels[initialSpec.id] ?: LocalModelInfo(
+        fileName = initialSpec.fileName,
+        sizeBytes = initialSpec.expectedSizeBytes,
+      ),
+      localModelsById = initialLocalModels,
+      availableStorageBytes = activeModelManager(initialSpec.id).getAvailableStorageBytes(),
       ttsState = ttsManager.state.value,
       sttState = readInitialSttState(application),
     ),
@@ -189,17 +213,161 @@ class BenchmarkViewModel(
     }
   }
 
-  fun refreshStorageAndModel() {
+  private fun readInitialActiveMode(): ChatMode {
+    val saved = modePrefs.getString(KEY_ACTIVE_MODE, ChatMode.CHAT.name)
+    return runCatching { ChatMode.valueOf(saved.orEmpty()) }.getOrDefault(ChatMode.CHAT)
+  }
+
+  private fun readInitialModeAssignments(): Map<ChatMode, String> {
+    val validIds = modelCatalog.map { it.id }.toSet()
+    return ChatMode.entries.associateWith { mode ->
+      val savedId = modePrefs.getString(modeModelPrefKey(mode), null)
+      when {
+        savedId != null && savedId in validIds -> savedId
+        mode.defaultModelId in validIds -> mode.defaultModelId
+        else -> modelCatalog.first().id
+      }
+    }
+  }
+
+  private fun modeModelPrefKey(mode: ChatMode): String = "mode_${mode.name.lowercase()}_model_id"
+
+  private fun resolveModelSpec(mode: ChatMode, assignments: Map<ChatMode, String>): ModelSpec {
+    val id = assignments[mode] ?: mode.defaultModelId
+    return modelCatalog.firstOrNull { it.id == id } ?: modelCatalog.first()
+  }
+
+  private fun activeModelManager(specId: String = _uiState.value.modelSpec.id): ModelManager {
+    return modelManagers[specId] ?: modelManagers.values.first()
+  }
+
+  private fun inspectAllModels(): Map<String, LocalModelInfo> {
+    return modelManagers.mapValues { (_, manager) -> manager.inspectLocalModel() }
+  }
+
+  /**
+   * Switches between Chat / Reasoning / Code modes.
+   * Locked during generation. Enforces a single loaded engine in memory.
+   */
+  fun selectChatMode(mode: ChatMode) {
+    if (_uiState.value.isGenerating) {
+      _uiState.update { it.copy(transientMessage = "Нельзя переключать режим во время генерации.") }
+      return
+    }
+    modePrefs.edit().putString(KEY_ACTIVE_MODE, mode.name).apply()
+    val targetSpec = resolveModelSpec(mode, _uiState.value.modeModelAssignments)
+    val allLocal = inspectAllModels()
+    val targetLocal = allLocal[targetSpec.id] ?: LocalModelInfo(
+      fileName = targetSpec.fileName,
+      sizeBytes = targetSpec.expectedSizeBytes,
+    )
     _uiState.update { state ->
       state.copy(
-        localModel = modelManager.inspectLocalModel(),
-        availableStorageBytes = modelManager.getAvailableStorageBytes(),
+        activeMode = mode,
+        modelSpec = targetSpec,
+        localModelsById = allLocal,
+        localModel = targetLocal,
+        availableStorageBytes = activeModelManager(targetSpec.id).getAvailableStorageBytes(),
+        lastErrorText = null,
+      )
+    }
+    syncEngineForSelectedModel(targetSpec, targetLocal)
+  }
+
+  /**
+   * Reassigns the catalog model used for the currently active mode and persists the choice.
+   */
+  fun assignModelToCurrentMode(modelId: String) {
+    if (_uiState.value.isGenerating) {
+      _uiState.update { it.copy(transientMessage = "Нельзя менять модель во время генерации.") }
+      return
+    }
+    val targetSpec = modelCatalog.firstOrNull { it.id == modelId } ?: return
+    val currentMode = _uiState.value.activeMode
+    modePrefs.edit().putString(modeModelPrefKey(currentMode), modelId).apply()
+    val updatedAssignments = _uiState.value.modeModelAssignments.toMutableMap().apply {
+      put(currentMode, modelId)
+    }
+    val allLocal = inspectAllModels()
+    val targetLocal = allLocal[targetSpec.id] ?: LocalModelInfo(
+      fileName = targetSpec.fileName,
+      sizeBytes = targetSpec.expectedSizeBytes,
+    )
+    _uiState.update { state ->
+      state.copy(
+        modeModelAssignments = updatedAssignments,
+        modelSpec = targetSpec,
+        localModelsById = allLocal,
+        localModel = targetLocal,
+        availableStorageBytes = activeModelManager(targetSpec.id).getAvailableStorageBytes(),
+        lastErrorText = null,
+      )
+    }
+    syncEngineForSelectedModel(targetSpec, targetLocal)
+  }
+
+  private fun syncEngineForSelectedModel(targetSpec: ModelSpec, targetLocal: LocalModelInfo) {
+    if (_uiState.value.isTransferring) return
+    val hasModelFile = !targetLocal.absolutePath.isNullOrBlank()
+    val targetBackend = _uiState.value.selectedBackend
+
+    if (!hasModelFile) {
+      // Single-engine rule: unload previous model when switching to a mode whose model isn't downloaded.
+      if (llmEngine.isInitialized || engineLoadJob?.isActive == true) {
+        engineLoadJob?.cancel()
+        engineLoadJob = null
+        viewModelScope.launch {
+          stopGenerationAndWait()
+          llmEngine.close()
+          _uiState.update { state ->
+            state.copy(
+              engineState = EngineState.Unloaded,
+              loadedModelId = null,
+              metrics = state.metrics.copy(engineLoadMs = null, actualBackend = null),
+            )
+          }
+        }
+      } else {
+        _uiState.update { state ->
+          state.copy(
+            engineState = EngineState.Unloaded,
+            loadedModelId = null,
+            metrics = state.metrics.copy(engineLoadMs = null, actualBackend = null),
+          )
+        }
+      }
+      return
+    }
+
+    if (
+      llmEngine.isInitialized &&
+      _uiState.value.loadedModelId == targetSpec.id &&
+      llmEngine.activeBackend == targetBackend
+    ) {
+      return
+    }
+
+    engineLoadJob?.cancel()
+    engineLoadJob = null
+    loadEngine(targetBackend = targetBackend, targetSpec = targetSpec)
+  }
+
+  fun refreshStorageAndModel() {
+    val allLocal = inspectAllModels()
+    val currentSpec = _uiState.value.modelSpec
+    _uiState.update { state ->
+      state.copy(
+        localModelsById = allLocal,
+        localModel = allLocal[currentSpec.id] ?: state.localModel,
+        availableStorageBytes = activeModelManager(currentSpec.id).getAvailableStorageBytes(),
       )
     }
   }
 
   fun startOrResumeDownload(forceRestart: Boolean = false) {
     if (transferJob?.isActive == true) return
+    val spec = _uiState.value.modelSpec
+    val manager = activeModelManager(spec.id)
 
     transferJob = viewModelScope.launch {
       if (_uiState.value.isEngineLoaded || _uiState.value.isGenerating) {
@@ -208,31 +376,34 @@ class BenchmarkViewModel(
         _uiState.update {
           it.copy(
             engineState = EngineState.Unloaded,
+            loadedModelId = null,
             metrics = it.metrics.copy(actualBackend = null, engineLoadMs = null),
           )
         }
       }
 
-      modelManager.downloadModel(forceRestart = forceRestart).collect { event ->
+      manager.downloadModel(forceRestart = forceRestart).collect { event ->
         when (event) {
           is TransferEvent.StateChanged -> {
             _uiState.update { state ->
               val updatedError = (event.state as? ModelTransferState.Error)?.message ?: state.lastErrorText
               state.copy(
                 transferState = event.state,
-                availableStorageBytes = modelManager.getAvailableStorageBytes(),
+                availableStorageBytes = manager.getAvailableStorageBytes(),
                 lastErrorText = if (event.state is ModelTransferState.Downloading) null else updatedError,
               )
             }
           }
           is TransferEvent.Completed -> {
+            val allLocal = inspectAllModels()
             _uiState.update { state ->
               state.copy(
-                localModel = event.info,
+                localModelsById = allLocal,
+                localModel = if (state.modelSpec.id == spec.id) event.info else state.localModel,
                 transferState = ModelTransferState.Idle,
-                availableStorageBytes = modelManager.getAvailableStorageBytes(),
+                availableStorageBytes = manager.getAvailableStorageBytes(),
                 lastErrorText = null,
-                transientMessage = "Модель готова и проверена по SHA256",
+                transientMessage = "Модель готова и проверена по SHA256: ${spec.displayName}",
               )
             }
           }
@@ -240,10 +411,12 @@ class BenchmarkViewModel(
       }
 
       // Refresh partial byte count if download stopped early.
+      val refreshedAll = inspectAllModels()
       _uiState.update { state ->
         state.copy(
-          localModel = modelManager.inspectLocalModel(),
-          availableStorageBytes = modelManager.getAvailableStorageBytes(),
+          localModelsById = refreshedAll,
+          localModel = refreshedAll[state.modelSpec.id] ?: state.localModel,
+          availableStorageBytes = activeModelManager(state.modelSpec.id).getAvailableStorageBytes(),
         )
       }
     }
@@ -252,16 +425,20 @@ class BenchmarkViewModel(
   fun pauseDownload() {
     transferJob?.cancel()
     transferJob = null
+    val spec = _uiState.value.modelSpec
+    val manager = activeModelManager(spec.id)
+    val allLocal = inspectAllModels()
+    val local = allLocal[spec.id] ?: manager.inspectLocalModel()
     _uiState.update { state ->
-      val local = modelManager.inspectLocalModel()
       state.copy(
+        localModelsById = allLocal,
         localModel = local,
         transferState = if (local.partialBytes > 0L) {
-          ModelTransferState.Paused(local.partialBytes, state.modelSpec.expectedSizeBytes)
+          ModelTransferState.Paused(local.partialBytes, spec.expectedSizeBytes)
         } else {
           ModelTransferState.Idle
         },
-        availableStorageBytes = modelManager.getAvailableStorageBytes(),
+        availableStorageBytes = manager.getAvailableStorageBytes(),
         transientMessage = "Скачивание приостановлено. Прогресс сохранён.",
       )
     }
@@ -272,6 +449,8 @@ class BenchmarkViewModel(
       _uiState.update { it.copy(transientMessage = "Дождитесь завершения текущей операции с файлом.") }
       return
     }
+    val spec = _uiState.value.modelSpec
+    val manager = activeModelManager(spec.id)
 
     transferJob = viewModelScope.launch {
       if (_uiState.value.isEngineLoaded || _uiState.value.isGenerating) {
@@ -280,29 +459,32 @@ class BenchmarkViewModel(
         _uiState.update {
           it.copy(
             engineState = EngineState.Unloaded,
+            loadedModelId = null,
             metrics = it.metrics.copy(actualBackend = null, engineLoadMs = null),
           )
         }
       }
 
-      modelManager.importModelFromUri(uri).collect { event ->
+      manager.importModelFromUri(uri).collect { event ->
         when (event) {
           is TransferEvent.StateChanged -> {
             _uiState.update { state ->
               val err = (event.state as? ModelTransferState.Error)?.message ?: state.lastErrorText
               state.copy(
                 transferState = event.state,
-                availableStorageBytes = modelManager.getAvailableStorageBytes(),
+                availableStorageBytes = manager.getAvailableStorageBytes(),
                 lastErrorText = if (event.state is ModelTransferState.Importing) null else err,
               )
             }
           }
           is TransferEvent.Completed -> {
+            val allLocal = inspectAllModels()
             _uiState.update { state ->
               state.copy(
-                localModel = event.info,
+                localModelsById = allLocal,
+                localModel = if (state.modelSpec.id == spec.id) event.info else state.localModel,
                 transferState = ModelTransferState.Idle,
-                availableStorageBytes = modelManager.getAvailableStorageBytes(),
+                availableStorageBytes = manager.getAvailableStorageBytes(),
                 lastErrorText = null,
                 transientMessage = "Импортировано: ${event.info.fileName}",
               )
@@ -314,19 +496,26 @@ class BenchmarkViewModel(
   }
 
   fun deleteModelFile() {
+    val spec = _uiState.value.modelSpec
+    val manager = activeModelManager(spec.id)
     viewModelScope.launch {
       transferJob?.cancel()
       transferJob?.join()
       stopGenerationAndWait()
-      llmEngine.close()
-      modelManager.deleteActiveModel()
-      modelManager.deletePartialFile()
+      if (_uiState.value.loadedModelId == spec.id || llmEngine.isInitialized) {
+        llmEngine.close()
+      }
+      manager.deleteActiveModel()
+      manager.deletePartialFile()
+      val allLocal = inspectAllModels()
       _uiState.update { state ->
         state.copy(
-          localModel = modelManager.inspectLocalModel(),
-          availableStorageBytes = modelManager.getAvailableStorageBytes(),
+          localModelsById = allLocal,
+          localModel = allLocal[state.modelSpec.id] ?: manager.inspectLocalModel(),
+          availableStorageBytes = manager.getAvailableStorageBytes(),
           transferState = ModelTransferState.Idle,
           engineState = EngineState.Unloaded,
+          loadedModelId = null,
           metrics = BenchmarkMetrics(),
           responseText = "",
           lastErrorText = null,
@@ -338,11 +527,15 @@ class BenchmarkViewModel(
 
   fun deletePartialFile() {
     transferJob?.cancel()
-    modelManager.deletePartialFile()
+    val spec = _uiState.value.modelSpec
+    val manager = activeModelManager(spec.id)
+    manager.deletePartialFile()
+    val allLocal = inspectAllModels()
     _uiState.update { state ->
       state.copy(
-        localModel = modelManager.inspectLocalModel(),
-        availableStorageBytes = modelManager.getAvailableStorageBytes(),
+        localModelsById = allLocal,
+        localModel = allLocal[state.modelSpec.id] ?: manager.inspectLocalModel(),
+        availableStorageBytes = manager.getAvailableStorageBytes(),
         transferState = ModelTransferState.Idle,
         transientMessage = "Временный файл удалён",
       )
@@ -365,6 +558,7 @@ class BenchmarkViewModel(
         state.copy(
           selectedBackend = backend,
           engineState = EngineState.Unloaded,
+          loadedModelId = null,
           metrics = state.metrics.copy(
             engineLoadMs = null,
             actualBackend = null,
@@ -375,12 +569,17 @@ class BenchmarkViewModel(
     }
   }
 
-  fun loadEngine(targetBackend: ComputeBackend = _uiState.value.selectedBackend) {
+  fun loadEngine(
+    targetBackend: ComputeBackend = _uiState.value.selectedBackend,
+    targetSpec: ModelSpec = _uiState.value.modelSpec,
+  ) {
     if (engineLoadJob?.isActive == true) return
-    val modelPath = _uiState.value.localModel.absolutePath
+    val localInfo = _uiState.value.localModelsById[targetSpec.id]
+      ?: activeModelManager(targetSpec.id).inspectLocalModel()
+    val modelPath = localInfo.absolutePath
     if (modelPath.isNullOrBlank()) {
       _uiState.update {
-        it.copy(transientMessage = "Сначала скачайте или импортируйте файл .litertlm.")
+        it.copy(transientMessage = "Сначала скачайте или импортируйте файл .litertlm для ${targetSpec.displayName}.")
       }
       return
     }
@@ -397,6 +596,7 @@ class BenchmarkViewModel(
         it.copy(
           selectedBackend = targetBackend,
           engineState = EngineState.Loading(targetBackend),
+          loadedModelId = null,
           lastErrorText = null,
         )
       }
@@ -407,6 +607,7 @@ class BenchmarkViewModel(
         _uiState.update { state ->
           state.copy(
             engineState = EngineState.Ready(targetBackend, loadDurationMs),
+            loadedModelId = targetSpec.id,
             metrics = state.metrics.copy(
               engineLoadMs = loadDurationMs,
               actualBackend = actualBackendLabel,
@@ -415,7 +616,7 @@ class BenchmarkViewModel(
           )
         }
       } catch (ce: CancellationException) {
-        _uiState.update { it.copy(engineState = EngineState.Unloaded) }
+        _uiState.update { it.copy(engineState = EngineState.Unloaded, loadedModelId = null) }
         throw ce
       } catch (e: EngineLoadException) {
         // Explicit error reporting: NEVER switch GPU -> CPU silently.
@@ -426,6 +627,7 @@ class BenchmarkViewModel(
               message = e.message,
               offerCpuSwitch = e.backend == ComputeBackend.GPU,
             ),
+            loadedModelId = null,
             metrics = state.metrics.copy(
               engineLoadMs = null,
               actualBackend = null,
@@ -442,6 +644,7 @@ class BenchmarkViewModel(
               message = "Ошибка загрузки ${targetBackend.label}: $msg",
               offerCpuSwitch = targetBackend == ComputeBackend.GPU,
             ),
+            loadedModelId = null,
             metrics = state.metrics.copy(
               engineLoadMs = null,
               actualBackend = null,
@@ -465,6 +668,7 @@ class BenchmarkViewModel(
       _uiState.update { state ->
         state.copy(
           engineState = EngineState.Unloaded,
+          loadedModelId = null,
           metrics = state.metrics.copy(
             engineLoadMs = null,
             actualBackend = null,
@@ -1167,6 +1371,8 @@ class BenchmarkViewModel(
   }
 
   companion object {
+    private const val MODE_PREFS_NAME = "sovereign_shell_s_mode_prefs"
+    private const val KEY_ACTIVE_MODE = "active_chat_mode"
     private const val STT_PREFS_NAME = "sovereign_shell_s_stt_prefs"
     private const val KEY_STT_ENGINE = "stt_engine"
     private const val KEY_VOSK_SHA256 = "vosk_verified_sha256"

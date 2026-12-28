@@ -11,10 +11,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Psychology
-import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material.icons.rounded.ChatBubble
 import androidx.compose.material.icons.rounded.Psychology
-import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -40,7 +40,7 @@ import com.example.ui.theme.SovereignShellSTheme
 import com.example.viewmodel.MemoryViewModel
 
 private enum class AppRootTab(val label: String) {
-  BENCHMARK("Замер"),
+  BENCHMARK("Чат"),
   MEMORY("Память")
 }
 
@@ -94,11 +94,11 @@ class MainActivity : ComponentActivity() {
                 icon = {
                   Icon(
                     imageVector = if (activeTab == AppRootTab.BENCHMARK) {
-                      Icons.Rounded.Speed
+                      Icons.Rounded.ChatBubble
                     } else {
-                      Icons.Outlined.Speed
+                      Icons.Outlined.ChatBubbleOutline
                     },
-                    contentDescription = "Замер"
+                    contentDescription = "Чат"
                   )
                 },
                 label = { Text(AppRootTab.BENCHMARK.label) },

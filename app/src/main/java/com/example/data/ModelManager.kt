@@ -98,10 +98,39 @@ class ModelManager(
     }
   }
 
+  private val keyActivePath: String
+    get() = "model_${spec.id}_path"
+
+  private val keyActiveSha256: String
+    get() = "model_${spec.id}_sha256"
+
+  private val keyActiveImported: String
+    get() = "model_${spec.id}_imported"
+
+  private fun readStoredPath(): String? {
+    return prefs.getString(keyActivePath, null)
+      ?: if (spec.id == ModelSpec.GEMMA_4_E2B_IT.id) prefs.getString(KEY_ACTIVE_PATH, null) else null
+  }
+
+  private fun readStoredSha(): String? {
+    return prefs.getString(keyActiveSha256, null)
+      ?: if (spec.id == ModelSpec.GEMMA_4_E2B_IT.id) prefs.getString(KEY_ACTIVE_SHA256, null) else null
+  }
+
+  private fun readStoredImported(): Boolean {
+    return if (prefs.contains(keyActiveImported)) {
+      prefs.getBoolean(keyActiveImported, false)
+    } else if (spec.id == ModelSpec.GEMMA_4_E2B_IT.id) {
+      prefs.getBoolean(KEY_ACTIVE_IMPORTED, false)
+    } else {
+      false
+    }
+  }
+
   fun inspectLocalModel(): LocalModelInfo {
-    val storedPath = prefs.getString(KEY_ACTIVE_PATH, null)
-    val storedHash = prefs.getString(KEY_ACTIVE_SHA256, null)
-    val storedImported = prefs.getBoolean(KEY_ACTIVE_IMPORTED, false)
+    val storedPath = readStoredPath()
+    val storedHash = readStoredSha()
+    val storedImported = readStoredImported()
 
     if (!storedPath.isNullOrBlank()) {
       val activeFile = File(storedPath)
@@ -511,11 +540,17 @@ class ModelManager(
       File(path).takeIf { it.exists() }?.delete()
     }
     officialModelFile.takeIf { it.exists() }?.delete()
-    prefs.edit()
-      .remove(KEY_ACTIVE_PATH)
-      .remove(KEY_ACTIVE_SHA256)
-      .remove(KEY_ACTIVE_IMPORTED)
-      .apply()
+    val editor = prefs.edit()
+      .remove(keyActivePath)
+      .remove(keyActiveSha256)
+      .remove(keyActiveImported)
+    if (spec.id == ModelSpec.GEMMA_4_E2B_IT.id) {
+      editor
+        .remove(KEY_ACTIVE_PATH)
+        .remove(KEY_ACTIVE_SHA256)
+        .remove(KEY_ACTIVE_IMPORTED)
+    }
+    editor.apply()
   }
 
   fun deletePartialFile() {
@@ -524,9 +559,9 @@ class ModelManager(
 
   private fun saveActiveModel(path: String, sha256: String, imported: Boolean) {
     prefs.edit()
-      .putString(KEY_ACTIVE_PATH, path)
-      .putString(KEY_ACTIVE_SHA256, sha256)
-      .putBoolean(KEY_ACTIVE_IMPORTED, imported)
+      .putString(keyActivePath, path)
+      .putString(keyActiveSha256, sha256)
+      .putBoolean(keyActiveImported, imported)
       .apply()
   }
 
