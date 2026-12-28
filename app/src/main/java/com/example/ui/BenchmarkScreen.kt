@@ -79,6 +79,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.actions.VoiceCommandInterceptor
 import com.example.audio.VoskAudioRecorder
 import com.example.model.ModelTransferState
 import com.example.model.SttEngine
@@ -131,7 +132,7 @@ fun BenchmarkScreen(
       onFinished = { spoken ->
         viewModel.setListening(false)
         if (spoken.isNotBlank()) {
-          viewModel.appendRecognizedPromptText(spoken)
+          viewModel.handleRecognizedVoiceInput(spoken)
         }
       },
     )
@@ -173,7 +174,7 @@ fun BenchmarkScreen(
         val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
         val spokenText = matches?.firstOrNull()?.trim()
         if (!spokenText.isNullOrEmpty()) {
-          viewModel.appendRecognizedPromptText(spokenText)
+          viewModel.handleRecognizedVoiceInput(spokenText)
         }
       }
       override fun onPartialResults(partialResults: Bundle?) {}
@@ -272,12 +273,15 @@ fun BenchmarkScreen(
     contentWindowInsets = if (respectSafeDrawingInsets) WindowInsets.safeDrawing else WindowInsets(0, 0, 0, 0),
     snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
     bottomBar = {
+      val isQuickCommand = remember(uiState.promptText) {
+        VoiceCommandInterceptor.parse(uiState.promptText) != null
+      }
       PromptComposerBar(
         promptText = uiState.promptText,
         isGenerating = uiState.isGenerating,
         isSpeaking = uiState.ttsState.isSpeaking,
         isListening = uiState.sttState.isListening,
-        canSend = uiState.isEngineLoaded && !uiState.isGenerating,
+        canSend = !uiState.isGenerating && (uiState.isEngineLoaded || isQuickCommand),
         injectRagContext = uiState.injectRagContext,
         lastRagChunkCount = uiState.lastRagChunkCount,
         applyNavBarsPadding = respectSafeDrawingInsets,
@@ -356,6 +360,7 @@ fun BenchmarkScreen(
           responseText = uiState.responseText,
           isGenerating = uiState.isGenerating,
           wasStopped = uiState.metrics.wasStoppedByUser,
+          isQuickAction = uiState.lastResponseFromQuickAction,
           onClearOutput = viewModel::clearOutput,
         )
 
@@ -486,6 +491,7 @@ private fun OutputConsoleCard(
   responseText: String,
   isGenerating: Boolean,
   wasStopped: Boolean,
+  isQuickAction: Boolean,
   onClearOutput: () -> Unit,
 ) {
   val semantic = SovereignTheme.semanticColors
@@ -522,6 +528,11 @@ private fun OutputConsoleCard(
               color = MaterialTheme.colorScheme.primary,
               container = MaterialTheme.colorScheme.primaryContainer,
               showDot = true,
+            )
+            isQuickAction && responseText.isNotEmpty() -> OutputBadge(
+              text = stringResource(R.string.output_quick_action_badge),
+              color = MaterialTheme.colorScheme.primary,
+              container = MaterialTheme.colorScheme.primaryContainer,
             )
             wasStopped -> OutputBadge(
               text = stringResource(R.string.output_stopped_badge),

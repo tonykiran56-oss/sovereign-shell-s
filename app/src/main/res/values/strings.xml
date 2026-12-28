@@ -82,6 +82,7 @@
     <string name="msg_vosk_recorder_failed">Не удалось инициализировать AudioRecord (16 кГц, моно).</string>
     <string name="cd_mic_icon">Голосовой ввод</string>
     <string name="cd_stt_icon">Настройки распознавания речи</string>
+    <string name="output_quick_action_badge">Без модели</string>
 
     <string name="section_output_title">Ответ (поток)</string>
     <string name="output_placeholder">Введите запрос ниже и нажмите «Отправить». Ответ появится потоком.</string>

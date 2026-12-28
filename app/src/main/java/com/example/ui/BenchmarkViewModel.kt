@@ -2,6 +2,7 @@ package com.example.ui
 
 import android.app.Application
 import android.content.Context
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
@@ -9,6 +10,10 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
 import com.example.R
+import com.example.actions.InterceptedVoiceCommand
+import com.example.actions.QuickActionsHelper
+import com.example.actions.VoiceCommandInterceptor
+import com.example.actions.VolumeAction
 import com.example.audio.StreamSentenceBuffer
 import com.example.audio.StreamingTtsManager
 import com.example.audio.SttPolicy
@@ -27,11 +32,13 @@ import com.example.model.DeviceInfo
 import com.example.model.DownloadProgressState
 import com.example.model.EngineState
 import com.example.model.LocalModelInfo
+import com.example.model.MemoryEntry
 import com.example.model.ModelSpec
 import com.example.model.ModelTransferState
 import com.example.model.SttEngine
 import com.example.nativebridge.VoskSttEngine
 import com.example.storage.VoskModelManager
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -55,6 +62,8 @@ data class BenchmarkUiState(
   val lastRagChunkCount: Int = 0,
   val ttsState: TtsUiState = TtsUiState(),
   val sttState: SttUiState = SttUiState(),
+  val isFlashlightOn: Boolean = false,
+  val lastResponseFromQuickAction: Boolean = false,
   val metrics: BenchmarkMetrics = BenchmarkMetrics(),
   val lastErrorText: String? = null,
   val transientMessage: String? = null,
@@ -672,12 +681,144 @@ class BenchmarkViewModel(
     }
   }
 
+  /**
+   * Inserts recognized speech into the prompt input field.
+   * If it matches a whitelisted quick command, executes it immediately without calling the LLM.
+   */
+  fun handleRecognizedVoiceInput(spoken: String) {
+    val clean = spoken.trim()
+    if (clean.isEmpty()) return
+    appendRecognizedPromptText(clean)
+    tryHandleQuickCommand(clean)
+  }
+
+  /**
+   * Executes whitelisted quick actions natively without loading or invoking the LLM.
+   * Only direct user input (text or voice) may call this — NEVER model output.
+   */
+  fun tryHandleQuickCommand(rawInput: String): Boolean {
+    val command = VoiceCommandInterceptor.parse(rawInput) ?: return false
+    val app = getApplication<Application>()
+
+    when (command) {
+      InterceptedVoiceCommand.Stop -> {
+        stopGeneration()
+        _uiState.update { it.copy(transientMessage = "Остановлено") }
+      }
+      InterceptedVoiceCommand.TellTime -> {
+        val reply = QuickActionsHelper.formatCurrentTimeReport()
+        showQuickActionReply(reply, speak = true)
+      }
+      is InterceptedVoiceCommand.SaveNote -> {
+        saveQuickNoteToMemory(command.text)
+      }
+      is InterceptedVoiceCommand.SetFlashlight -> {
+        val targetOn = command.enable ?: !_uiState.value.isFlashlightOn
+        QuickActionsHelper.toggleFlashlight(app, targetOn)
+          .onSuccess { enabled ->
+            _uiState.update { it.copy(isFlashlightOn = enabled) }
+            showQuickActionReply(
+              if (enabled) "Фонарик включён." else "Фонарик выключен.",
+              speak = true,
+            )
+          }
+          .onFailure { err ->
+            showQuickActionReply(
+              "Фонарик недоступен: ${err.message ?: err::class.java.simpleName}",
+              speak = false,
+            )
+          }
+      }
+      is InterceptedVoiceCommand.SetTimer -> {
+        val mins = command.minutes
+        if (mins != null) {
+          QuickActionsHelper.setTimer(app, mins)
+            .onSuccess { msg -> showQuickActionReply(msg, speak = true) }
+            .onFailure { err ->
+              val msg = err.message ?: "Ошибка таймера"
+              showQuickActionReply(msg, speak = false)
+            }
+        } else {
+          showQuickActionReply("Укажите минуты, например: «таймер на 5 минут».", speak = true)
+        }
+      }
+      is InterceptedVoiceCommand.SetAlarm -> {
+        QuickActionsHelper.setAlarm(app, command.hour, command.minute)
+          .onSuccess { msg -> showQuickActionReply(msg, speak = true) }
+          .onFailure { err ->
+            val msg = err.message ?: "Ошибка будильника"
+            showQuickActionReply(msg, speak = false)
+          }
+      }
+      is InterceptedVoiceCommand.AdjustVolume -> {
+        val dir = when (command.action) {
+          VolumeAction.UP -> AudioManager.ADJUST_RAISE
+          VolumeAction.DOWN -> AudioManager.ADJUST_LOWER
+          VolumeAction.MUTE -> AudioManager.ADJUST_TOGGLE_MUTE
+        }
+        QuickActionsHelper.adjustVolume(app, dir)
+          .onSuccess {
+            val label = when (command.action) {
+              VolumeAction.UP -> "Громкость увеличена."
+              VolumeAction.DOWN -> "Громкость уменьшена."
+              VolumeAction.MUTE -> "Режим звука переключён."
+            }
+            showQuickActionReply(label, speak = false)
+          }
+          .onFailure { err ->
+            showQuickActionReply("Ошибка громкости: ${err.message}", speak = false)
+          }
+      }
+    }
+    return true
+  }
+
+  private fun saveQuickNoteToMemory(noteText: String) {
+    val clean = noteText.trim()
+    if (clean.isEmpty()) return
+    val now = System.currentTimeMillis()
+    val entry = MemoryEntry(
+      id = "note_${UUID.randomUUID().toString().take(8)}",
+      title = clean.take(40),
+      content = clean,
+      source = "note",
+      timestamp = now,
+      updatedAt = now,
+      status = MemoryEntry.STATUS_VERIFIED,
+      confidence = MemoryEntry.DEFAULT_VERIFIED_CONFIDENCE,
+      expiresAt = 0L,
+    )
+    viewModelScope.launch {
+      withContext(Dispatchers.IO) {
+        memoryDb.upsertEntry(entry)
+      }
+      showQuickActionReply("Заметка сохранена в memory.db: «$clean»", speak = true)
+    }
+  }
+
+  private fun showQuickActionReply(reply: String, speak: Boolean) {
+    _uiState.update { state ->
+      state.copy(
+        responseText = reply,
+        lastResponseFromQuickAction = true,
+        transientMessage = reply,
+      )
+    }
+    if (speak) {
+      val ttsSnapshot = ttsManager.state.value
+      if (ttsSnapshot.enabled && ttsSnapshot.isRussianReady) {
+        ttsManager.speakTestPhrase(reply)
+      }
+    }
+  }
+
   fun clearOutput() {
     if (_uiState.value.isGenerating) return
     _uiState.update { state ->
       state.copy(
         responseText = "",
         lastRagChunkCount = 0,
+        lastResponseFromQuickAction = false,
         metrics = state.metrics.copy(
           timeToFirstTokenMs = null,
           totalGenerationMs = null,
@@ -695,6 +836,10 @@ class BenchmarkViewModel(
       _uiState.update { it.copy(transientMessage = "Введите текст запроса.") }
       return
     }
+    // Zero-Trust instant whitelist commands bypass the LLM entirely and work with no model loaded.
+    if (tryHandleQuickCommand(userPrompt)) {
+      return
+    }
     if (!llmEngine.isInitialized) {
       _uiState.update { it.copy(transientMessage = "Движок не загружен. Нажмите «Загрузить движок».") }
       return
@@ -702,6 +847,7 @@ class BenchmarkViewModel(
     if (_uiState.value.isGenerating) {
       return
     }
+    _uiState.update { it.copy(lastResponseFromQuickAction = false) }
 
     val activeBackend = llmEngine.activeBackend ?: _uiState.value.selectedBackend
     val loadDuration = (_uiState.value.engineState as? EngineState.Ready)?.loadDurationMs
