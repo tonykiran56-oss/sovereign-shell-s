@@ -313,3 +313,26 @@ object BenchmarkReportFormatter {
     }.trimEnd()
   }
 }
+
+object AboutReportFormatter {
+  /**
+   * Minimal privacy-safe diagnostic report for the "О программе" section.
+   * Strictly excludes auth tokens, PC Agent addresses, chat history, prompts, and memory contents.
+   */
+  fun buildReport(
+    deviceInfo: DeviceInfo,
+    modelDisplayName: String,
+    modelFileName: String,
+    backend: ComputeBackend,
+  ): String {
+    return buildString {
+      appendLine("Sovereign Shell S — Отчёт")
+      appendLine("Версия: ${deviceInfo.appVersion}")
+      appendLine("Устройство: ${listOf(deviceInfo.manufacturer, deviceInfo.model).filter { it.isNotBlank() }.joinToString(" ")}")
+      appendLine("Android: ${deviceInfo.androidRelease} (API ${deviceInfo.sdkInt})")
+      appendLine("Модель: $modelDisplayName ($modelFileName)")
+      appendLine("Вычисления: ${backend.label}")
+    }.trimEnd()
+  }
+}
+

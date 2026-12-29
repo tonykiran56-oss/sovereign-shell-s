@@ -43,10 +43,11 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.example.ui.BenchmarkScreen
 import com.example.ui.BenchmarkViewModel
 import com.example.ui.screens.MainOrbScreen
 import com.example.ui.screens.MemoryScreen
+import com.example.ui.screens.SettingsAccordionScreen
+import com.example.ui.screens.SettingsSection
 import com.example.ui.theme.BioluminescentCyan
 import com.example.ui.theme.OledBlack
 import com.example.ui.theme.SovereignShellSTheme
@@ -74,6 +75,7 @@ class MainActivity : ComponentActivity() {
         val memoryUiState by memoryViewModel.uiState.collectAsStateWithLifecycle()
         val memorySnackbarHostState = remember { SnackbarHostState() }
         var destination by rememberSaveable { mutableStateOf(RootDestination.ORB) }
+        var settingsInitialSection by rememberSaveable { mutableStateOf(SettingsSection.MODEL) }
 
         BackHandler(enabled = destination != RootDestination.ORB) {
           destination = when (destination) {
@@ -101,7 +103,14 @@ class MainActivity : ComponentActivity() {
           RootDestination.ORB -> {
             MainOrbScreen(
               viewModel = benchmarkViewModel,
-              onOpenSettings = { destination = RootDestination.SETTINGS },
+              onOpenSettings = {
+                settingsInitialSection = SettingsSection.MODEL
+                destination = RootDestination.SETTINGS
+              },
+              onOpenModelsSettings = {
+                settingsInitialSection = SettingsSection.MODEL
+                destination = RootDestination.SETTINGS
+              },
               onOpenMemory = { destination = RootDestination.MEMORY },
             )
           }
@@ -133,7 +142,7 @@ class MainActivity : ComponentActivity() {
                   )
                 }
                 Text(
-                  text = "Настройки и консоль",
+                  text = "Настройки",
                   style = MaterialTheme.typography.titleMedium,
                   color = TextPrimary,
                 )
@@ -151,9 +160,11 @@ class MainActivity : ComponentActivity() {
               }
               HorizontalDivider(color = TitaniumBorder)
               Box(modifier = Modifier.weight(1f)) {
-                BenchmarkScreen(
-                  viewModel = benchmarkViewModel,
-                  respectSafeDrawingInsets = false,
+                SettingsAccordionScreen(
+                  benchmarkViewModel = benchmarkViewModel,
+                  memoryViewModel = memoryViewModel,
+                  initialSection = settingsInitialSection,
+                  onOpenMemory = { destination = RootDestination.MEMORY },
                 )
               }
             }

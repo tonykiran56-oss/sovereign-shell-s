@@ -31,6 +31,7 @@ import com.example.engine.EngineLoadException
 import com.example.engine.LiteRtEngine
 import com.example.engine.LlmEngine
 import com.example.engine.ThinkTagFilter
+import com.example.model.AboutReportFormatter
 import com.example.model.BackendPolicy
 import com.example.model.BenchmarkMetrics
 import com.example.model.BenchmarkReportFormatter
@@ -90,6 +91,8 @@ data class BenchmarkUiState(
   val sessionHistory: List<ChatSessionTurn> = emptyList(),
   val injectRagContext: Boolean = true,
   val lastRagChunkCount: Int = 0,
+  val systemPrompt: String = "",
+  val missingModelNoticeSpec: ModelSpec? = null,
   val ttsState: TtsUiState = TtsUiState(),
   val showOnlineTtsConsentDialog: Boolean = false,
   val sttState: SttUiState = SttUiState(),
@@ -203,6 +206,7 @@ class BenchmarkViewModel(
           runCatching { ModelsFolderScanner.getFolderDisplayName(application.applicationContext, Uri.parse(it)) }.getOrNull()
         },
       ),
+      systemPrompt = modePrefs.getString(KEY_SYSTEM_PROMPT, "").orEmpty(),
       ttsState = ttsManager.state.value,
       sttState = readInitialSttState(application),
       chatTarget = initialChatTarget,
@@ -335,6 +339,7 @@ class BenchmarkViewModel(
     _uiState.update { state ->
       state.copy(
         chatTarget = target,
+        missingModelNoticeSpec = if (target == ChatTarget.PC) null else state.missingModelNoticeSpec,
         pcState = state.pcState.copy(errorMessage = null),
       )
     }
@@ -517,6 +522,7 @@ class BenchmarkViewModel(
     if (switchedFromGpu) {
       modePrefs.edit().putString(KEY_SELECTED_BACKEND, ComputeBackend.CPU.name).apply()
     }
+    val isModelMissing = targetLocal.absolutePath.isNullOrBlank() && _uiState.value.chatTarget == ChatTarget.PHONE
     _uiState.update { state ->
       state.copy(
         activeMode = mode,
@@ -527,11 +533,17 @@ class BenchmarkViewModel(
         selectedBackend = resolvedBackend,
         allowedBackends = allowed,
         backendRestrictionNote = restrictionNote,
+        missingModelNoticeSpec = if (isModelMissing) targetSpec else null,
         lastErrorText = null,
-        transientMessage = if (switchedFromGpu) {
-          BackendPolicy.switchedFromGpuMessage(targetSpec, targetLocal)
-        } else {
-          state.transientMessage
+        transientMessage = when {
+          switchedFromGpu && isModelMissing ->
+            "${BackendPolicy.switchedFromGpuMessage(targetSpec, targetLocal)} Модель не скачана."
+          switchedFromGpu ->
+            BackendPolicy.switchedFromGpuMessage(targetSpec, targetLocal)
+          isModelMissing ->
+            "Модель ${targetSpec.displayName} не скачана. Откройте раздел «Модель»."
+          else ->
+            state.transientMessage
         },
       )
     }
@@ -565,6 +577,7 @@ class BenchmarkViewModel(
     if (switchedFromGpu) {
       modePrefs.edit().putString(KEY_SELECTED_BACKEND, ComputeBackend.CPU.name).apply()
     }
+    val isModelMissing = targetLocal.absolutePath.isNullOrBlank() && _uiState.value.chatTarget == ChatTarget.PHONE
     _uiState.update { state ->
       state.copy(
         modeModelAssignments = updatedAssignments,
@@ -575,11 +588,17 @@ class BenchmarkViewModel(
         selectedBackend = resolvedBackend,
         allowedBackends = allowed,
         backendRestrictionNote = restrictionNote,
+        missingModelNoticeSpec = if (isModelMissing) targetSpec else null,
         lastErrorText = null,
-        transientMessage = if (switchedFromGpu) {
-          BackendPolicy.switchedFromGpuMessage(targetSpec, targetLocal)
-        } else {
-          state.transientMessage
+        transientMessage = when {
+          switchedFromGpu && isModelMissing ->
+            "${BackendPolicy.switchedFromGpuMessage(targetSpec, targetLocal)} Модель не скачана."
+          switchedFromGpu ->
+            BackendPolicy.switchedFromGpuMessage(targetSpec, targetLocal)
+          isModelMissing ->
+            "Модель ${targetSpec.displayName} не скачана. Откройте раздел «Модель»."
+          else ->
+            state.transientMessage
         },
       )
     }
@@ -680,6 +699,7 @@ class BenchmarkViewModel(
               state.copy(
                 localModelsById = allLocal,
                 localModel = if (state.modelSpec.id == spec.id) event.info else state.localModel,
+                missingModelNoticeSpec = if (state.missingModelNoticeSpec?.id == spec.id) null else state.missingModelNoticeSpec,
                 transferState = ModelTransferState.Idle,
                 availableStorageBytes = manager.getAvailableStorageBytes(),
                 lastErrorText = null,
@@ -943,6 +963,7 @@ class BenchmarkViewModel(
                 state.copy(
                   localModelsById = allLocal,
                   localModel = updatedActiveLocal,
+                  missingModelNoticeSpec = if (updatedActiveLocal.absolutePath.isNullOrBlank()) state.missingModelNoticeSpec else null,
                   selectedBackend = resolvedBackend,
                   allowedBackends = allowed,
                   backendRestrictionNote = restrictionNote,
@@ -1200,6 +1221,20 @@ class BenchmarkViewModel(
 
   fun toggleInjectRagContext() {
     _uiState.update { it.copy(injectRagContext = !it.injectRagContext) }
+  }
+
+  fun updateSystemPrompt(prompt: String) {
+    modePrefs.edit().putString(KEY_SYSTEM_PROMPT, prompt).apply()
+    _uiState.update { it.copy(systemPrompt = prompt) }
+  }
+
+  fun clearSystemPrompt() {
+    modePrefs.edit().remove(KEY_SYSTEM_PROMPT).apply()
+    _uiState.update { it.copy(systemPrompt = "") }
+  }
+
+  fun dismissMissingModelNotice() {
+    _uiState.update { it.copy(missingModelNoticeSpec = null) }
   }
 
   fun setTtsEnabled(enabled: Boolean) {
@@ -1755,8 +1790,9 @@ class BenchmarkViewModel(
       )
     }
 
+    val customSystemPrompt = _uiState.value.systemPrompt.trim()
     generationJob = viewModelScope.launch {
-      val (fullPrompt, ragCount) = if (useRag) {
+      val (ragPrompt, ragCount) = if (useRag) {
         withContext(Dispatchers.IO) {
           memoryDb.seedDefaultHelpIfEmpty()
           val hits = memoryDb.searchRagContext(
@@ -1780,6 +1816,12 @@ class BenchmarkViewModel(
         }
       } else {
         userPrompt to 0
+      }
+      // Custom system prompt is applied ONLY in Phone mode (PC mode sends raw user command only).
+      val fullPrompt = if (customSystemPrompt.isNotEmpty()) {
+        "$customSystemPrompt\n\n$ragPrompt"
+      } else {
+        ragPrompt
       }
 
       val promptLength = fullPrompt.length
@@ -2156,6 +2198,25 @@ class BenchmarkViewModel(
     )
   }
 
+  /**
+   * Minimal privacy-safe report for the "О программе" screen.
+   * Contains ONLY: version, device, Android, model, CPU/GPU.
+   * Never includes token, PC host, chat history, prompts, or memory.
+   */
+  fun buildAboutDiagnosticReport(): String {
+    val state = _uiState.value
+    val activeBackend = (state.engineState as? EngineState.Ready)?.backend
+      ?: (state.engineState as? EngineState.Generating)?.backend
+      ?: llmEngine.activeBackend
+      ?: state.selectedBackend
+    return AboutReportFormatter.buildReport(
+      deviceInfo = deviceInfo,
+      modelDisplayName = state.modelSpec.displayName,
+      modelFileName = state.localModel.fileName.ifBlank { state.modelSpec.fileName },
+      backend = activeBackend,
+    )
+  }
+
   fun notifyMessage(message: String) {
     _uiState.update { it.copy(transientMessage = message) }
   }
@@ -2202,6 +2263,7 @@ class BenchmarkViewModel(
     private const val KEY_PC_HOST = "pc_host"
     private const val KEY_SELECTED_BACKEND = "selected_backend"
     private const val KEY_MODELS_FOLDER_URI = "models_folder_uri"
+    private const val KEY_SYSTEM_PROMPT = "custom_system_prompt"
     private const val STT_PREFS_NAME = "sovereign_shell_s_stt_prefs"
     private const val KEY_STT_ENGINE = "stt_engine"
     private const val KEY_VOSK_SHA256 = "vosk_verified_sha256"

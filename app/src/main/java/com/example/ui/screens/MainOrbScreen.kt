@@ -57,7 +57,9 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Bookmarks
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Code
@@ -167,6 +169,7 @@ fun MainOrbScreen(
     onOpenSettings: () -> Unit,
     onOpenMemory: () -> Unit,
     modifier: Modifier = Modifier,
+    onOpenModelsSettings: () -> Unit = onOpenSettings,
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -582,6 +585,12 @@ fun MainOrbScreen(
             )
         }
 
+        val gpuError = (uiState.engineState as? EngineState.Error)?.takeIf { it.offerCpuSwitch }
+        val missingModelSpec = uiState.missingModelNoticeSpec
+            ?.takeIf { uiState.chatTarget == ChatTarget.PHONE && uiState.localModel.absolutePath.isNullOrBlank() }
+        val ttsMissingOffline = uiState.ttsState.enabled && uiState.ttsState.hasVoiceIssue
+        val hasQuietActionNotice = gpuError != null || missingModelSpec != null || ttsMissingOffline
+
         // Base main screen: swipe-up region explicitly covers top bar, background, orb, and response card,
         // and EXCLUDES the bottom capsule bar.
         Column(
@@ -676,10 +685,8 @@ fun MainOrbScreen(
                     )
                 }
 
-                // Quiet actionable notice right above the bottom capsule (Rule 5 GPU fallback & TTS missing voice)
-                val gpuError = (uiState.engineState as? EngineState.Error)?.takeIf { it.offerCpuSwitch }
-                val ttsMissingOffline = uiState.ttsState.enabled && uiState.ttsState.hasVoiceIssue
-                AnimatedVisibility(visible = gpuError != null || ttsMissingOffline) {
+                // Quiet actionable notice right above the bottom capsule (GPU error, missing mode model, TTS missing voice)
+                AnimatedVisibility(visible = hasQuietActionNotice) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -687,16 +694,25 @@ fun MainOrbScreen(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        if (gpuError != null) {
-                            QuietActionNotice(
+                        when {
+                            gpuError != null -> QuietActionNotice(
                                 dotColor = AmberWarmup,
                                 text = "Ошибка GPU",
                                 actionLabel = "На CPU",
                                 testTag = "notice_gpu_switch_cpu",
                                 onAction = viewModel::switchToCpuAndLoad,
                             )
-                        } else if (ttsMissingOffline) {
-                            QuietActionNotice(
+                            missingModelSpec != null -> QuietActionNotice(
+                                dotColor = AmberWarmup,
+                                text = "${shortModelLabel(missingModelSpec.displayName)} не скачана",
+                                actionLabel = "К моделям",
+                                testTag = "notice_missing_model_goto_models",
+                                onAction = {
+                                    viewModel.dismissMissingModelNotice()
+                                    onOpenModelsSettings()
+                                },
+                            )
+                            ttsMissingOffline -> QuietActionNotice(
                                 dotColor = AmberWarmup,
                                 text = "Офлайн-голос не найден",
                                 actionLabel = "Настроить",
@@ -751,7 +767,11 @@ fun MainOrbScreen(
             hostState = snackbarHostState,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = 86.dp, start = 16.dp, end = 16.dp),
+                .padding(
+                    bottom = if (hasQuietActionNotice) 152.dp else 86.dp,
+                    start = 16.dp,
+                    end = 16.dp,
+                ),
         )
     }
 }
@@ -930,37 +950,37 @@ private fun QuietActionNotice(
     testTag: String,
     onAction: () -> Unit,
 ) {
-    Row(
+    Box(
         modifier = Modifier
-            .heightIn(min = 24.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(ObsidianSurface90)
-            .border(0.8.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(12.dp))
-            .padding(start = 10.dp, end = 4.dp)
+            .heightIn(min = 48.dp)
+            .widthIn(min = 48.dp)
+            .clip(RoundedCornerShape(24.dp))
+            .clickable(onClick = onAction)
             .testTag(testTag),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        Box(
+        Row(
             modifier = Modifier
-                .size(5.dp)
-                .clip(CircleShape)
-                .background(dotColor),
-        )
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-            color = Color(0xFF94A3B8),
-            maxLines = 1,
-        )
-        Box(
-            modifier = Modifier
-                .minimumInteractiveComponentSize()
-                .clip(RoundedCornerShape(8.dp))
-                .clickable(onClick = onAction)
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            contentAlignment = Alignment.Center,
+                .heightIn(min = 28.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(ObsidianSurface90)
+                .border(0.8.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(14.dp))
+                .padding(horizontal = 12.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            Box(
+                modifier = Modifier
+                    .size(5.dp)
+                    .clip(CircleShape)
+                    .background(dotColor),
+            )
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                color = Color(0xFF94A3B8),
+                maxLines = 1,
+            )
             Text(
                 text = actionLabel,
                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
@@ -1125,53 +1145,83 @@ private fun BottomCapsuleBar(
                 expanded = showPlusMenu,
                 onDismissRequest = onDismissPlusMenu,
                 containerColor = ObsidianSurface,
+                modifier = Modifier
+                    .border(0.8.dp, TitaniumBorder, RoundedCornerShape(12.dp))
+                    .testTag("plus_dropdown_menu"),
             ) {
-                ChatMode.entries.forEach { mode ->
+                val orderedModes = listOf(
+                    ChatMode.CHAT to "Диалог",
+                    ChatMode.CODE to "Код",
+                    ChatMode.REASONING to "Рассуждения",
+                )
+                orderedModes.forEach { (mode, displayLabel) ->
                     val isSelected = activeMode == mode
                     DropdownMenuItem(
                         enabled = !isGenerating,
                         text = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(if (isSelected) BioluminescentCyan else Color.Transparent),
-                                )
-                                Text(
-                                    text = mode.label,
-                                    color = if (isSelected) TextPrimary else TextSecondary,
-                                )
-                            }
+                            Text(
+                                text = displayLabel,
+                                color = when {
+                                    isGenerating -> TextMuted
+                                    isSelected -> TextPrimary
+                                    else -> TextSecondary
+                                },
+                                maxLines = 1,
+                            )
                         },
                         leadingIcon = {
                             Icon(
                                 imageVector = when (mode) {
                                     ChatMode.CHAT -> Icons.Rounded.ChatBubbleOutline
-                                    ChatMode.REASONING -> Icons.Rounded.Psychology
                                     ChatMode.CODE -> Icons.Rounded.Code
+                                    ChatMode.REASONING -> Icons.Rounded.Psychology
                                 },
                                 contentDescription = null,
-                                tint = if (isSelected) BioluminescentCyan else TextSecondary,
+                                tint = when {
+                                    isGenerating -> TextMuted
+                                    isSelected -> BioluminescentCyan
+                                    else -> TextSecondary
+                                },
                                 modifier = Modifier.size(18.dp),
                             )
+                        },
+                        trailingIcon = if (isSelected) {
+                            {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = "Активный режим",
+                                    tint = BioluminescentCyan,
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .testTag("plus_mode_active_${mode.name.lowercase()}"),
+                                )
+                            }
+                        } else {
+                            null
                         },
                         onClick = {
                             onDismissPlusMenu()
                             onSelectMode(mode)
                         },
-                        modifier = Modifier.testTag("plus_mode_${mode.name.lowercase()}"),
+                        modifier = Modifier
+                            .background(
+                                if (isSelected) BioluminescentCyan.copy(alpha = 0.08f) else Color.Transparent,
+                            )
+                            .testTag("plus_mode_${mode.name.lowercase()}"),
                     )
                 }
                 HorizontalDivider(color = TitaniumBorder)
                 DropdownMenuItem(
-                    text = { Text(text = "Память", color = TextPrimary) },
+                    text = {
+                        Text(
+                            text = "Память",
+                            color = TextPrimary,
+                            maxLines = 1,
+                        )
+                    },
                     leadingIcon = {
                         Icon(
-                            imageVector = Icons.Rounded.Psychology,
+                            imageVector = Icons.Rounded.Bookmarks,
                             contentDescription = null,
                             tint = BioluminescentCyan,
                             modifier = Modifier.size(18.dp),
