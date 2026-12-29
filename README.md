@@ -1,130 +1,22 @@
-# Sovereign Shell S
+<div align="center">
+<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
+</div>
 
-Локальный Android-ассистент с приоритетом офлайн-работы на движке **LiteRT-LM** (`0.20.0`), локальной памятью **SQLite (`memory.db`) + FTS5/BM25**, потоковой русской озвучкой (**TTS**), голосовым вводом (**Android STT / Vosk JNI**), белым списком быстрых команд и опциональным подключением к **PC Agent** в локальной сети или **Tailscale**.
+# Run and deploy your AI Studio app
 
-## Основные возможности
+This contains everything you need to run your app locally.
 
-### 1. Локальные модели и режимы (LiteRT-LM)
-Каталог моделей задаётся в `app/src/main/assets/models_catalog_litert.json` и содержит две проверенные модели (лицензия `Apache-2.0`):
+View your app in AI Studio: https://ai.studio/apps/97975e76-fbc6-4e67-9bf5-2c73b8a2fe2c
 
-| Модель | Файл | Размер | Доступные бэкенды |
-| --- | --- | --- | --- |
-| **Gemma 4 E2B IT** | `gemma-4-E2B-it.litertlm` | `2 588 147 712` Б (~2,41 ГБ) | `CPU`, `GPU` |
-| **Qwen 3.5 0.8B** | `Qwen3.5-0.8B_mixed48_h1024.litertlm` | `486 539 264` Б (~464 МБ) | только `CPU` |
+## Run Locally
 
-- **Три режима чата** (режим «Фото» не включён):
-  - **«Чат»** (по умолчанию Qwen 3.5 0.8B): `enableThinking = false`, `thinkingTokenBudget = 0`, `maxOutputToken = 384`.
-  - **«Рассуждения»** (по умолчанию Gemma 4 E2B IT): `enableThinking = true`, `thinkingTokenBudget = 512`, `maxOutputToken = 768`.
-  - **«Код»** (по умолчанию Gemma 4 E2B IT): `enableThinking = false`, `thinkingTokenBudget = 0`, `maxOutputToken = 512`.
-- В памяти держится **только один движок**; модель загружается при выборе режима и блокируется от переключения на время генерации.
-- **Фильтрация рассуждений:** потоковый фильтр `ThinkTagFilter` отсекает блоки `<think>...</think>` и `<|channel>thought...<channel|>`, чтобы ход мыслей не смешивался с ответом и не озвучивался.
-- **Бэкенды без скрытого переключения:** для Qwen 3.5 0.8B и сторонних моделей не из каталога доступен только `CPU`; при сохранённом `GPU` приложение явно переключается на `CPU` с уведомлением. При ошибке `GPU` на Gemma автопереключения на `CPU` нет — выводится ошибка и кнопка «Переключить на CPU».
-- **Управление файлами моделей:**
-  - Скачивание с проверкой свободного места, докачкой (`Range`) и проверкой SHA256.
-  - Импорт одиночного `.litertlm` через системный выбор файлов.
-  - Выбор папки с моделями (`ACTION_OPEN_DOCUMENT_TREE`) с сохранением read-only доступа между запусками (без `MANAGE_EXTERNAL_STORAGE`), прогрессом копирования, отменой и удалением временного файла при сбое; оригиналы не изменяются.
-  - Модели с совпадением размера и SHA256 помечаются **«Проверена»**, остальные — **«Не из каталога: только CPU»**.
-- **Сворачиваемый блок замера и отчёт:** отображаются режим, модель, статус рассуждений, лимит токенов, время загрузки движка, время до первого фрагмента, общее время ответа, длина запроса/ответа, фактический бэкенд, статус TTS (`имя голоса`, `сеть`, `время до первого звука`) и ошибки. Кнопка **«Копировать отчёт»** копирует сводку без токенов и секретов.
+**Prerequisites:**  [Android Studio](https://developer.android.com/studio)
 
-### 2. Локальная память (`memory.db`), FTS5 и RAG
-- SQLite-база `memory.db` с таблицами `facts`, `memory_meta` и виртуальным индексом `facts_fts` (`FTS5`, токенизатор `unicode61`) с триггерами `facts_ai`, `facts_ad`, `facts_au` и ранжированием **BM25** (с автоматическим fallback-поиском при отсутствии FTS5).
-- **Карантин `STAGING`:** черновики не попадают в RAG-контекст и не отправляются на ПК до ручного подтверждения пользователем; поддерживаются подтверждение в `VERIFIED`, удаление и очистка истекших записей (GC).
-- **Встроенная справка (RAG):** короткие чанки справки по Sovereign Shell S переиндексируются кнопкой «Справка». Локальные RAG-источники (`readme`, `commands`, `notes`, `code`, `file:*`) изолированы от синхронизации с ПК.
-- **Поиск на экране «Память»:** ищет через FTS5 + BM25 с учётом `STAGING` (при наличии fallback-режима отображается бейдж).
 
-### 3. Озвучка ответов (TTS)
-- Потоковое чтение по предложениям через `StreamSentenceBuffer` во время генерации (не дожидаясь конца ответа), с настройкой **скорости** и **тона**.
-- **Режим «Офлайн / Онлайн»** (по умолчанию **«Офлайн»**):
-  - В режиме **«Офлайн»** выбирается только установленный русский голос с `isNetworkConnectionRequired == false`; если его нет, показывается предупреждение с кнопкой перехода в настройки синтеза речи (например, для установки RHVoice) без скрытого перехода на сеть или английский.
-  - Переключение в **«Онлайн»** возможно только вручную после окна подтверждения с предупреждением о передаче текста ответа (включая данные из памяти) поставщику синтезатора. Пока режим активен, в чате отображается бейдж **«Онлайн-голос»**.
-  - Ошибки `speak()` и `onError()` выводятся пользователю явно; автоматического переключения режима нет.
-- Кнопки **«Проверить голос»**, **«Настройки синтеза речи»** и переключатель озвучки; кнопка **«Стоп»** мгновенно останавливает генерацию, речь и микрофон.
-
-### 4. Голосовой ввод (Android STT / Vosk Offline)
-- Выбор движка: **Android STT** или **Vosk Offline (JNI)**. Скрытого переключения с Vosk на Android STT при недоступности нет — показывается причина.
-- Нативный мост в пакете `com.example.nativebridge` и `app/src/main/cpp/CMakeLists.txt` (`ndkVersion = "27.0.12077973"`, ABI `arm64-v8a`).
-- Файлы `libvosk.so` и `vosk_api.h` **не хранятся в репозитории** (их подставляет сборка на GitHub); при их отсутствии `sovereign_vosk` собирается в fallback-режиме (`SOVEREIGN_HAS_VOSK=0`).
-- Загрузка модели `Vosk Small RU 0.22` (~45 МБ) выполняется по кнопке с проверкой SHA256.
-- Разрешение `RECORD_AUDIO` запрашивается при первом нажатии на микрофон.
-- При старте записи очищается поле ввода и останавливается TTS (чтобы микрофон не слышал ответ). По завершении фразы или повторном нажатии микрофона запись выключается и отправляется **один раз** (переключатель **«Отправлять голос сразу»**, по умолчанию включён); пустой результат не отправляется; **«Стоп»** отменяет запись без отправки.
-
-### 5. Быстрые действия без модели (Zero-Trust)
-- Работают и для текста, и для голоса через строгий белый список `VoiceCommandInterceptor`:
-  - фонарик, таймер, будильник, заметки (сохраняются в `memory.db`), громкость, текущее время, «Стоп».
-- Вывод локальной модели или ответы с ПК **никогда** не запускают действия на телефоне.
-
-### 6. PC Agent (подключение, потоковый чат и ручная синхронизация памяти)
-- Переключатель **«Телефон / ПК»** (по умолчанию **«Телефон»**); скрытого переключения на ПК нет.
-- Поддерживаются проверка связи (`GET /health`) и потоковый чат (`POST /api/v1/command`, SSE `text/event-stream` с fallback на JSON) через `OkHttp 4.10.0`. Termux, загрузка файлов и vision в этот проект не переносились.
-- **Безопасность подключения:**
-  - Bearer-токен хранится только в **Android Keystore (AES-256-GCM)** через `SecureTokenStore` без записи в открытые настройки, логи или отчёты; совпадения с токеном в сообщениях об ошибках маскируются (`[REDACTED]`).
-  - HTTP разрешён только для локальной сети (`localhost`, `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `::1`, `fc00::/7`, `fe80::/10`) и **Tailscale (`100.64.0.0/10`)**. Проверка выполняется в коде (`PcAddressValidator`) до каждого запроса; остальные HTTP-адреса отклоняются с требованием HTTPS.
-  - HTTP-перенаправления отключены (`followRedirects(false)`, `followSslRedirects(false)`), чтобы токен не мог уйти на другой хост.
-- **Синхронизация памяти (`/api/v1/memory/sync`, fallback `GET /api/v1/memory`):**
-  - Запускается **только вручную** по кнопке **«Синхронизировать»** на экране «Память».
-  - `STAGING` и локальные RAG-записи не отправляются на ПК и не удаляются при синхронизации.
-  - Конфликты поддерживают режимы `Last-Write-Wins` и ручной выбор: **«Телефон» (`KEEP_PHONE`)**, **«ПК» (`TAKE_PC`)**, **«Оба» (`KEEP_BOTH`)**.
-  - При любой ошибке сети (при получении или отправке `commit`) память телефона остаётся без изменений.
-  - По завершении отображается итог: **получено / отправлено / конфликтов**.
-
-## Стек и требования
-- **Kotlin** `2.4.21`, **AGP** `9.1.1`, **Jetpack Compose BOM** `2026.06.01`, **Material 3**
-- **LiteRT-LM Android** `0.20.0`
-- **OkHttp** `4.10.0`
-- **NDK** `27.0.12077973`, **CMake** `3.22.1`, ABI `arm64-v8a`
-- **Android SDK:** `minSdk = 24`, `targetSdk = 37`, `compileSdk = 37`
-- **Тесты:** JUnit 4, Robolectric `4.16.1`, `kotlinx-coroutines-test`
-
-### Разрешения в `AndroidManifest.xml`
-- `INTERNET`, `ACCESS_NETWORK_STATE` — загрузка моделей и связь с PC Agent
-- `RECORD_AUDIO` — голосовой ввод (runtime-запрос)
-- `com.android.alarm.permission.SET_ALARM` — быстрые команды будильника и таймера
-- `<queries>`: `TTS_SERVICE`, `RecognitionService`, `SET_ALARM`, `SET_TIMER`
-
-Termux (`RUN_COMMAND`), `CAMERA` и `MANAGE_EXTERNAL_STORAGE` **не используются**.
-
-## Структура проекта
-```text
-app/src/main/
-├── assets/
-│   └── models_catalog_litert.json   # Каталог моделей (Gemma 4 E2B IT, Qwen 3.5 0.8B)
-├── cpp/
-│   ├── CMakeLists.txt               # Сборка sovereign_vosk (с Vosk или fallback)
-│   └── vosk_jni.cpp                 # JNI-мост для Vosk
-└── java/com/example/
-    ├── MainActivity.kt              # Вкладки «Чат» и «Память»
-    ├── actions/                     # VoiceCommandInterceptor, QuickActionsHelper
-    ├── audio/                       # StreamingTtsManager, StreamSentenceBuffer, VoskAudioRecorder, VoiceSessionController, SttPolicy
-    ├── data/                        # MemoryDatabaseHelper, MemorySyncEngine, ModelCatalog, ModelManager, ModelsFolderScanner, ReadmeRagIndexer
-    ├── engine/                      # LiteRtEngine, ThinkTagFilter
-    ├── model/                       # Модели каталога, режимов, памяти, PC Agent, отчёта
-    ├── nativebridge/                # VoskSttEngine (пакет сохранён для JNI)
-    ├── network/                     # PcAddressValidator, LlmNetworkClient
-    ├── security/                    # SecureTokenStore (Android Keystore AES-256-GCM)
-    ├── storage/                     # VoskModelManager
-    ├── ui/                          # BenchmarkScreen, BenchmarkViewModel, components/, screens/MemoryScreen.kt, theme/
-    └── viewmodel/                   # MemoryViewModel
-```
-
-## Сборка и тестирование
-
-Запуск локальных unit- и Robolectric-тестов:
-```bash
-./gradlew :app:testDebugUnitTest --console=plain
-```
-
-Сборка debug APK:
-```bash
-./gradlew :app:assembleDebug --console=plain
-```
-
-На текущий момент в проекте **98/98** локальных тестов проходят (покрывают каталог и режимы, бэкенд-политики и импорт из папки, `ThinkTagFilter`, TTS/STT-политики и сессии автоотправки, белый список команд, FTS5/BM25 и карантин `STAGING`, валидатор адресов PC Agent, синхронизацию памяти, изоляцию `STAGING`/RAG и защиту от сбоев сети).
-
-## Ограничения, требующие проверки на устройстве
-Следующие сценарии невозможно полностью проверить без физического Android-устройства `arm64-v8a`, нативных библиотек Vosk и запущенного сервера PC Agent:
-- реальный инференс Gemma 4 E2B IT (CPU/GPU) и Qwen 3.5 0.8B (CPU) на LiteRT-LM;
-- работа нативного `libvosk.so` (собирается внешне в CI/GitHub);
-- поведение реальных голосов TTS (RHVoice и сетевых синтезаторов) и задержка до первого звука;
-- аппаратное шифрование Android Keystore AES-256-GCM;
-- реальный сетевой обмен с PC Agent (`/health`, SSE `/api/v1/command`, `/api/v1/memory/sync`) и блокировка перенаправлений на живом сервере;
-- проверка целостности виртуальной таблицы `facts_fts` (SQLite в Robolectric собран без модуля FTS5).
+1. Open Android Studio
+2. Select **Open** and choose the directory containing this project
+3. Allow Android Studio to fix any incompatibilities as it imports the project.
+4. Create a file named `.env` in the project directory and set `GEMINI_API_KEY` in that file to your Gemini API key (see `.env.example` for an example)
+5. Remove this line from the app's `build.gradle.kts` file: `signingConfig = signingConfigs.getByName("debugConfig")`
+6. Run the app on an emulator or physical device
+7. If you have already published your app in AI Studio, please [request upload key reset](https://support.google.com/googleplay/android-developer/answer/9842756#zippy=%2Crequest-an-upload-key-reset) in Google Play Console.

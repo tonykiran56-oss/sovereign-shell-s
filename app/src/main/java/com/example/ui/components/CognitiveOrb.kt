@@ -2,20 +2,21 @@ package com.example.ui.components
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -31,6 +32,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.model.EngineState
 import com.example.ui.BenchmarkUiState
 import com.example.ui.theme.AmberWarmup
@@ -39,6 +43,7 @@ import com.example.ui.theme.EmeraldReady
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlinx.coroutines.isActive
 
 enum class CoreState {
     IDLE,
@@ -48,11 +53,11 @@ enum class CoreState {
 }
 
 /**
- * Deterministically maps BenchmarkUiState to the central CognitiveOrb state:
- * STT listening -> LISTENING
- * Model loading / generating / PC streaming -> THINKING
- * TTS speaking -> SPEAKING
- * Otherwise -> IDLE
+ * Maps real BenchmarkUiState directly to the 4 orb states:
+ * - STT listening -> LISTENING
+ * - Model loading / generating / PC streaming -> THINKING
+ * - TTS speaking -> SPEAKING
+ * - Otherwise -> IDLE
  */
 fun resolveCoreState(uiState: BenchmarkUiState): CoreState = when {
     uiState.sttState.isListening -> CoreState.LISTENING
@@ -64,7 +69,7 @@ fun resolveCoreState(uiState: BenchmarkUiState): CoreState = when {
 }
 
 /**
- * Maps Vosk/Android STT RMS dB value (roughly -2..12 dB) into a smooth 0..1 level.
+ * Converts STT RMS dB level (approx. -2..12 dB) into a normalized 0..1 amplitude.
  */
 fun normalizeRmsToAudioLevel(rmsDb: Float): Float {
     if (rmsDb <= 0f) return 0f
@@ -75,16 +80,30 @@ private const val ORB_SEGMENTS = 72
 private const val TWO_PI = (2.0 * PI).toFloat()
 
 /**
- * Lightweight procedural liquid-glass cognitive orb bounded strictly to 220.dp x 220.dp.
- * Uses only 2-3 smooth harmonic waves, radial gradients, and cached Path buffers
- * with zero RenderEffect/blur and zero per-frame allocations.
+ * Stage R1 procedural Canvas orb (220.dp x 220.dp).
+ * - Uses only radial/linear gradients, specular arcs, and pre-allocated Path buffers (no blur, minSdk 24 safe).
+ * - Automatically stops all frame callbacks when the Lifecycle leaves RESUMED (app not on screen).
  */
 @Composable
 fun CognitiveOrb(
     state: CoreState,
     audioLevel: Float = 0f,
+    isAnimationEnabled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isResumed by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, _ ->
+            isResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     val clampedAudio = audioLevel.coerceIn(0f, 1f)
 
     val stateScale by animateFloatAsState(
@@ -108,7 +127,7 @@ fun CognitiveOrb(
             CoreState.THINKING -> AmberWarmup
             CoreState.SPEAKING -> EmeraldReady
         },
-        animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 450, easing = FastOutSlowInEasing),
         label = "orb_primary_glow",
     )
 
@@ -119,7 +138,7 @@ fun CognitiveOrb(
             CoreState.THINKING -> Color(0xFFFFF4D2)
             CoreState.SPEAKING -> BioluminescentCyan
         },
-        animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 450, easing = FastOutSlowInEasing),
         label = "orb_secondary_glow",
     )
 
@@ -130,60 +149,54 @@ fun CognitiveOrb(
             CoreState.THINKING -> Color(0xFF2B1C06)
             CoreState.SPEAKING -> Color(0xFF062C28)
         },
-        animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 450, easing = FastOutSlowInEasing),
         label = "orb_core_tint",
     )
 
-    val rimWarmAccent by animateColorAsState(
+    val rimAccent by animateColorAsState(
         targetValue = when (state) {
             CoreState.IDLE -> Color(0xFFC8BEB2)
             CoreState.LISTENING -> Color(0xFF56D7FF)
             CoreState.THINKING -> Color(0xFFFFD166)
             CoreState.SPEAKING -> Color(0xFF5EEAD4)
         },
-        animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 450, easing = FastOutSlowInEasing),
         label = "orb_rim_accent",
     )
 
-    // Single lightweight transition driving breathing (~0.2 Hz = 5000 ms) and slow wave phase
-    val infiniteTransition = rememberInfiniteTransition(label = "cognitive_orb_motion")
-    val breathPhase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = TWO_PI,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 5000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "orb_breath_phase",
-    )
-    val harmonicPhase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = TWO_PI,
-        animationSpec = infiniteRepeatable(
-            animation = tween(
-                durationMillis = when (state) {
-                    CoreState.IDLE -> 9000
-                    CoreState.LISTENING -> 3200
-                    CoreState.THINKING -> 2200
-                    CoreState.SPEAKING -> 2800
-                },
-                easing = LinearEasing,
-            ),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "orb_harmonic_phase",
-    )
+    // Lifecycle-gated frame clock: stops completely when app is paused/backgrounded
+    var breathPhase by remember { mutableFloatStateOf(0f) }
+    var harmonicPhase by remember { mutableFloatStateOf(0f) }
+    val shouldAnimate = isResumed && isAnimationEnabled
 
-    // Pre-allocated Path objects to avoid GC churn during animation frames
+    LaunchedEffect(shouldAnimate, state) {
+        if (!shouldAnimate) return@LaunchedEffect
+        val breathPeriodSec = 5.0f // ~0.2 Hz calm breathing
+        val harmonicPeriodSec = when (state) {
+            CoreState.IDLE -> 9.0f
+            CoreState.LISTENING -> 3.2f
+            CoreState.THINKING -> 2.2f
+            CoreState.SPEAKING -> 2.8f
+        }
+        var lastFrameNs = withFrameNanos { it }
+        while (isActive) {
+            val nowNs = withFrameNanos { it }
+            val dtSec = ((nowNs - lastFrameNs).coerceIn(0L, 100_000_000L)) / 1_000_000_000f
+            lastFrameNs = nowNs
+            breathPhase = (breathPhase + (dtSec * TWO_PI / breathPeriodSec)) % TWO_PI
+            harmonicPhase = (harmonicPhase + (dtSec * TWO_PI / harmonicPeriodSec)) % TWO_PI
+        }
+    }
+
     val outerPath = remember { Path() }
     val innerRimPath = remember { Path() }
     val causticPath = remember { Path() }
 
     val stateDescription = when (state) {
-        CoreState.IDLE -> "Сфера: ожидание"
-        CoreState.LISTENING -> "Сфера: слушаю голос"
-        CoreState.THINKING -> "Сфера: обработка запроса"
-        CoreState.SPEAKING -> "Сфера: озвучка ответа"
+        CoreState.IDLE -> "Сфера: покой"
+        CoreState.LISTENING -> "Сфера: слушание"
+        CoreState.THINKING -> "Сфера: мышление"
+        CoreState.SPEAKING -> "Сфера: озвучка"
     }
 
     Canvas(
@@ -201,7 +214,6 @@ fun CognitiveOrb(
             CoreState.SPEAKING -> 1f + sin(breathPhase * 2.5f) * 0.030f
         }
         val radius = minDim * 0.34f * stateScale * baseBreath
-
         val amp = when (state) {
             CoreState.IDLE -> radius * 0.032f
             CoreState.LISTENING -> radius * (0.042f + clampedAudio * 0.032f)
@@ -209,7 +221,7 @@ fun CognitiveOrb(
             CoreState.SPEAKING -> radius * 0.052f
         }
 
-        // 1. Soft atmospheric outer halo (cheap radial gradient, zero blur)
+        // Soft outer glow (radial gradient, zero blur)
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(
@@ -224,39 +236,14 @@ fun CognitiveOrb(
             center = center,
         )
 
-        // 2. State-specific outer acoustic / harmonic waves
         when (state) {
-            CoreState.LISTENING -> drawListeningArcs(
-                center = center,
-                radius = radius,
-                color = primaryGlow,
-                phase = harmonicPhase,
-                audioLevel = clampedAudio,
-            )
-            CoreState.SPEAKING -> drawSpeakingHalo(
-                center = center,
-                radius = radius,
-                primary = primaryGlow,
-                secondary = secondaryGlow,
-                phase = harmonicPhase,
-                path = innerRimPath,
-            )
+            CoreState.LISTENING -> drawListeningArcs(center, radius, primaryGlow, harmonicPhase, clampedAudio)
+            CoreState.SPEAKING -> drawSpeakingHalo(center, radius, primaryGlow, secondaryGlow, harmonicPhase, innerRimPath)
             else -> Unit
         }
 
-        // 3. Organic glass-shell outer contour (3 smooth wave harmonics)
-        buildHarmonicBlobPath(
-            path = outerPath,
-            center = center,
-            baseRadius = radius,
-            amp = amp,
-            phase = harmonicPhase,
-            freq1 = 3f,
-            freq2 = 5f,
-            freq3 = 7f,
-        )
+        buildHarmonicBlobPath(outerPath, center, radius, amp, harmonicPhase, 3f, 5f, 7f)
 
-        // 4. Deep obsidian glass interior + specular subsurface caustics
         clipPath(outerPath) {
             drawCircle(
                 brush = Brush.radialGradient(
@@ -271,11 +258,10 @@ fun CognitiveOrb(
                 center = center,
             )
 
-            // Secondary warm/silver caustic reflection at lower-right
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        rimWarmAccent.copy(alpha = if (state == CoreState.THINKING) 0.34f else 0.22f),
+                        rimAccent.copy(alpha = if (state == CoreState.THINKING) 0.34f else 0.22f),
                         Color.Transparent,
                     ),
                     center = Offset(center.x + radius * 0.56f, center.y + radius * 0.42f),
@@ -285,7 +271,6 @@ fun CognitiveOrb(
                 center = Offset(center.x + radius * 0.56f, center.y + radius * 0.42f),
             )
 
-            // Primary cyan/emerald caustic wave inside left-lower shell
             buildHarmonicBlobPath(
                 path = causticPath,
                 center = Offset(center.x - radius * 0.30f, center.y + radius * 0.18f),
@@ -308,18 +293,11 @@ fun CognitiveOrb(
                 ),
             )
 
-            // State-specific dense amber-gold & white core for THINKING
             if (state == CoreState.THINKING) {
-                drawThinkingCore(
-                    center = center,
-                    radius = radius,
-                    amber = primaryGlow,
-                    whiteGold = secondaryGlow,
-                    phase = harmonicPhase,
-                )
+                drawThinkingCore(center, radius, primaryGlow, secondaryGlow, harmonicPhase)
             }
 
-            // Inner glass shell sheen arc (top-left bright liquid highlight)
+            // Top-left specular highlight
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
@@ -334,13 +312,13 @@ fun CognitiveOrb(
                 center = Offset(center.x - radius * 0.34f, center.y - radius * 0.40f),
             )
 
-            // Subtle lower specular crescent
+            // Lower specular crescent
             drawArc(
                 brush = Brush.linearGradient(
                     colors = listOf(
                         Color.Transparent,
                         Color.White.copy(alpha = 0.34f),
-                        rimWarmAccent.copy(alpha = 0.28f),
+                        rimAccent.copy(alpha = 0.28f),
                         Color.Transparent,
                     ),
                     start = Offset(center.x - radius * 0.55f, center.y + radius * 0.65f),
@@ -354,24 +332,14 @@ fun CognitiveOrb(
                 style = Stroke(width = radius * 0.08f, cap = StrokeCap.Round),
             )
 
-            // Inner refracted glass ring
-            buildHarmonicBlobPath(
-                path = innerRimPath,
-                center = center,
-                baseRadius = radius * 0.87f,
-                amp = amp * 0.9f,
-                phase = -harmonicPhase * 0.8f + 1.2f,
-                freq1 = 3f,
-                freq2 = 5f,
-                freq3 = 6f,
-            )
+            buildHarmonicBlobPath(innerRimPath, center, radius * 0.87f, amp * 0.9f, -harmonicPhase * 0.8f + 1.2f, 3f, 5f, 6f)
             drawPath(
                 path = innerRimPath,
                 brush = Brush.linearGradient(
                     colors = listOf(
                         Color.White.copy(alpha = 0.40f),
                         primaryGlow.copy(alpha = 0.18f),
-                        rimWarmAccent.copy(alpha = 0.26f),
+                        rimAccent.copy(alpha = 0.26f),
                     ),
                     start = Offset(center.x - radius, center.y - radius),
                     end = Offset(center.x + radius, center.y + radius),
@@ -380,13 +348,13 @@ fun CognitiveOrb(
             )
         }
 
-        // 5. Crisp outer liquid-glass rim highlight
+        // Crisp outer rim
         drawPath(
             path = outerPath,
             brush = Brush.linearGradient(
                 0f to Color.White.copy(alpha = 0.72f),
                 0.35f to primaryGlow.copy(alpha = 0.65f),
-                0.72f to rimWarmAccent.copy(alpha = 0.55f),
+                0.72f to rimAccent.copy(alpha = 0.55f),
                 1f to Color.White.copy(alpha = 0.42f),
                 start = Offset(center.x - radius, center.y - radius),
                 end = Offset(center.x + radius, center.y + radius),
@@ -394,7 +362,6 @@ fun CognitiveOrb(
             style = Stroke(width = 2.dp.toPx()),
         )
 
-        // Small crisp glass reflection dot at top-left shoulder
         rotate(degrees = -34f, pivot = center) {
             drawOval(
                 color = Color.White.copy(alpha = if (state == CoreState.THINKING) 0.42f else 0.62f),
@@ -454,25 +421,8 @@ private fun DrawScope.drawListeningArcs(
         val topLeft = Offset(center.x - ringRadius, center.y - ringRadius)
         val arcSize = Size(ringRadius * 2f, ringRadius * 2f)
         val stroke = Stroke(width = 1.3.dp.toPx(), cap = StrokeCap.Round)
-        // Left and right acoustic wave arcs mirroring the reference Listening state
-        drawArc(
-            color = color.copy(alpha = alpha),
-            startAngle = -34f,
-            sweepAngle = 68f,
-            useCenter = false,
-            topLeft = topLeft,
-            size = arcSize,
-            style = stroke,
-        )
-        drawArc(
-            color = color.copy(alpha = alpha),
-            startAngle = 146f,
-            sweepAngle = 68f,
-            useCenter = false,
-            topLeft = topLeft,
-            size = arcSize,
-            style = stroke,
-        )
+        drawArc(color.copy(alpha = alpha), -34f, 68f, false, topLeft, arcSize, style = stroke)
+        drawArc(color.copy(alpha = alpha), 146f, 68f, false, topLeft, arcSize, style = stroke)
     }
 }
 
@@ -484,16 +434,7 @@ private fun DrawScope.drawSpeakingHalo(
     phase: Float,
     path: Path,
 ) {
-    buildHarmonicBlobPath(
-        path = path,
-        center = center,
-        baseRadius = radius * 1.12f,
-        amp = radius * 0.068f,
-        phase = phase * 1.6f,
-        freq1 = 4f,
-        freq2 = 6f,
-        freq3 = 2f,
-    )
+    buildHarmonicBlobPath(path, center, radius * 1.12f, radius * 0.068f, phase * 1.6f, 4f, 6f, 2f)
     drawPath(
         path = path,
         brush = Brush.linearGradient(
@@ -516,7 +457,6 @@ private fun DrawScope.drawThinkingCore(
     whiteGold: Color,
     phase: Float,
 ) {
-    // Dense glowing star-core
     drawCircle(
         brush = Brush.radialGradient(
             0f to Color.White.copy(alpha = 0.92f),
@@ -529,8 +469,6 @@ private fun DrawScope.drawThinkingCore(
         radius = radius * 0.85f,
         center = center,
     )
-
-    // Three rotating energy filament arcs representing LiteRT Prefill / Thinking
     val baseDeg = phase * (180f / PI.toFloat())
     for (i in 0 until 3) {
         val deg = baseDeg * (if (i % 2 == 0) 1f else -1.2f) + i * 60f

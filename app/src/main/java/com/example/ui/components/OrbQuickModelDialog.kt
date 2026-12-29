@@ -30,10 +30,12 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -42,20 +44,23 @@ import com.example.model.ByteFormatter
 import com.example.model.ChatMode
 import com.example.model.ChatTarget
 import com.example.model.ComputeBackend
+import com.example.model.DeviceRamHelper
 import com.example.model.EngineState
 import com.example.ui.BenchmarkUiState
 import com.example.ui.theme.AmberWarmup
 import com.example.ui.theme.BioluminescentCyan
 import com.example.ui.theme.EmeraldReady
-import com.example.ui.theme.ObsidianSurface
+import com.example.ui.theme.JetBrainsMonoFamily
+import com.example.ui.theme.ObsidianSurface90
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TitaniumBorder
+import java.util.Locale
 
 /**
- * Compact obsidian dialog triggered by tapping the top status capsule.
- * Reuses existing BenchmarkViewModel actions without modifying business logic.
+ * Compact obsidian model/backend/target picker opened from the top `model • LiteRT` pill.
+ * Shows real free RAM via DeviceRamHelper and reuses existing BenchmarkViewModel actions.
  */
 @Composable
 fun OrbQuickModelDialog(
@@ -70,6 +75,8 @@ fun OrbQuickModelDialog(
     onSelectTarget: (ChatTarget) -> Unit,
     onOpenSettings: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val freeRamGb = remember(context) { DeviceRamHelper.getAvailableRamGb(context) }
     val isLoading = uiState.engineState is EngineState.Loading
     val isModelInstalled = !uiState.localModel.absolutePath.isNullOrBlank()
 
@@ -87,7 +94,7 @@ fun OrbQuickModelDialog(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = "Модель и режим",
+                    text = "Выбор модели",
                     style = MaterialTheme.typography.titleMedium,
                     color = TextPrimary,
                 )
@@ -104,18 +111,18 @@ fun OrbQuickModelDialog(
                 }
             }
 
-            // Target selector: Phone / PC
+            // Target selector: Телефон / ПК
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                listOf(ChatTarget.PHONE to "Телефон", ChatTarget.PC to "ПК Agent").forEach { (target, label) ->
+                listOf(ChatTarget.PHONE to "Телефон", ChatTarget.PC to "ПК").forEach { (target, label) ->
                     val selected = uiState.chatTarget == target
                     Surface(
                         onClick = { onSelectTarget(target) },
                         enabled = !uiState.isGenerating,
                         shape = RoundedCornerShape(12.dp),
-                        color = if (selected) BioluminescentCyan.copy(alpha = 0.14f) else Color(0xFF0A0E15),
+                        color = if (selected) BioluminescentCyan.copy(alpha = 0.14f) else Color(0xFF090D14),
                         border = BorderStroke(
                             1.dp,
                             if (selected) BioluminescentCyan.copy(alpha = 0.55f) else TitaniumBorder,
@@ -137,64 +144,22 @@ fun OrbQuickModelDialog(
             }
 
             if (uiState.chatTarget == ChatTarget.PHONE) {
-                // Mode selector (Chat, Reasoning, Code)
-                Text(
-                    text = "Режим чата",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = TextMuted,
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    ChatMode.entries.forEach { mode ->
-                        val selected = uiState.activeMode == mode
-                        Surface(
-                            onClick = { onSelectMode(mode) },
-                            enabled = !uiState.isGenerating && !uiState.isTransferring,
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (selected) BioluminescentCyan.copy(alpha = 0.16f) else Color(0xFF0A0E15),
-                            border = BorderStroke(
-                                1.dp,
-                                if (selected) BioluminescentCyan.copy(alpha = 0.55f) else TitaniumBorder,
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("quick_mode_${mode.name.lowercase()}"),
-                        ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier.padding(horizontal = 4.dp),
-                            ) {
-                                Text(
-                                    text = mode.label,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (selected) TextPrimary else TextSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Models list
-                Text(
-                    text = "Модель режима",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = TextMuted,
-                )
+                // Real catalog models
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     uiState.modelCatalog.forEach { spec ->
                         val selected = spec.id == uiState.modelSpec.id
                         val installed = !uiState.localModelsById[spec.id]?.absolutePath.isNullOrBlank()
+                        val backendHint = if (ComputeBackend.GPU in spec.supportedBackends) {
+                            "CPU/GPU"
+                        } else {
+                            "Только CPU"
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(
-                                    if (selected) BioluminescentCyan.copy(alpha = 0.10f) else Color(0xFF0A0E15),
+                                    if (selected) BioluminescentCyan.copy(alpha = 0.10f) else Color(0xFF090D14),
                                 )
                                 .clickable(enabled = !uiState.isGenerating && !uiState.isTransferring) {
                                     onAssignModel(spec.id)
@@ -233,9 +198,9 @@ fun OrbQuickModelDialog(
                                     )
                                     Text(
                                         text = if (installed) {
-                                            "Установлена · ${ByteFormatter.formatBytes(spec.expectedSizeBytes)}"
+                                            "$backendHint · ${ByteFormatter.formatBytes(spec.expectedSizeBytes)}"
                                         } else {
-                                            "Не скачана · ${ByteFormatter.formatBytes(spec.expectedSizeBytes)}"
+                                            "Не скачана · $backendHint · ${ByteFormatter.formatBytes(spec.expectedSizeBytes)}"
                                         },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = TextMuted,
@@ -245,8 +210,8 @@ fun OrbQuickModelDialog(
                             if (selected) {
                                 Icon(
                                     imageVector = Icons.Rounded.CheckCircle,
-                                    contentDescription = "Выбрана",
-                                    tint = BioluminescentCyan,
+                                    contentDescription = "Активная модель",
+                                    tint = EmeraldReady,
                                     modifier = Modifier.size(18.dp),
                                 )
                             }
@@ -254,7 +219,44 @@ fun OrbQuickModelDialog(
                     }
                 }
 
-                // Backend selector (CPU / GPU obeying BackendPolicy)
+                // Real modes (Chat / Reasoning / Code)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    ChatMode.entries.forEach { mode ->
+                        val selected = uiState.activeMode == mode
+                        Surface(
+                            onClick = { onSelectMode(mode) },
+                            enabled = !uiState.isGenerating && !uiState.isTransferring,
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) ObsidianSurface90 else Color(0xFF090D14),
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) BioluminescentCyan.copy(alpha = 0.55f) else TitaniumBorder,
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("quick_mode_${mode.name.lowercase()}"),
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 4.dp),
+                            ) {
+                                Text(
+                                    text = mode.label,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (selected) TextPrimary else TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Allowed backend selector (obeys BackendPolicy)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -266,7 +268,7 @@ fun OrbQuickModelDialog(
                             onClick = { onSelectBackend(backend) },
                             enabled = allowed && !uiState.isGenerating && !isLoading,
                             shape = RoundedCornerShape(10.dp),
-                            color = if (selected) ObsidianSurface else Color(0xFF0A0E15),
+                            color = if (selected) ObsidianSurface90 else Color(0xFF090D14),
                             border = BorderStroke(
                                 1.dp,
                                 if (selected) EmeraldReady.copy(alpha = 0.60f) else TitaniumBorder,
@@ -375,8 +377,14 @@ fun OrbQuickModelDialog(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
+                Text(
+                    text = String.format(Locale.US, "Свободно RAM: %.1f ГБ", freeRamGb),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                    color = TextMuted,
+                )
                 Surface(
                     onClick = {
                         onDismiss()
@@ -390,10 +398,10 @@ fun OrbQuickModelDialog(
                 ) {
                     Box(
                         contentAlignment = Alignment.Center,
-                        modifier = Modifier.padding(horizontal = 12.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp),
                     ) {
                         Text(
-                            text = "Все настройки и модели →",
+                            text = "Настройки →",
                             style = MaterialTheme.typography.labelMedium,
                             color = BioluminescentCyan,
                         )

@@ -7,13 +7,10 @@ import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -21,17 +18,10 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.AnchoredDraggableDefaults
-import androidx.compose.foundation.gestures.AnchoredDraggableState
-import androidx.compose.foundation.gestures.DraggableAnchors
-import androidx.compose.foundation.gestures.Orientation
-import androidx.compose.foundation.gestures.anchoredDraggable
-import androidx.compose.foundation.gestures.animateTo
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -41,29 +31,39 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -75,11 +75,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -89,18 +85,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -111,150 +103,59 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.actions.VoiceCommandInterceptor
 import com.example.audio.VoskAudioRecorder
+import com.example.model.ChatMode
 import com.example.model.ChatTarget
 import com.example.model.EngineState
 import com.example.model.SttEngine
 import com.example.ui.BenchmarkUiState
 import com.example.ui.BenchmarkViewModel
 import com.example.ui.components.CognitiveOrb
-import com.example.ui.components.CoreState
-import com.example.ui.components.DeviceTelemetrySnapshot
-import com.example.ui.components.ModePopoverOverlay
-import com.example.ui.components.OrbChatHistoryList
-import com.example.ui.components.OrbChatMessage
-import com.example.ui.components.OrbDialogTelemetryHeader
 import com.example.ui.components.OrbQuickModelDialog
 import com.example.ui.components.normalizeRmsToAudioLevel
 import com.example.ui.components.obsidianBevel
-import com.example.ui.components.obsidianSheetBevel
-import com.example.ui.components.readDeviceTelemetrySnapshot
-import com.example.ui.components.readTextDocumentFromUri
 import com.example.ui.components.resolveCoreState
 import com.example.ui.theme.AmberWarmup
 import com.example.ui.theme.BioluminescentCyan
 import com.example.ui.theme.CrimsonOffline
 import com.example.ui.theme.EmeraldReady
+import com.example.ui.theme.JetBrainsMonoFamily
+import com.example.ui.theme.ObsidianSurface
+import com.example.ui.theme.ObsidianSurface90
 import com.example.ui.theme.OledBlack
 import com.example.ui.theme.SlateInactive
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
-import java.util.Locale
+import com.example.ui.theme.TitaniumBorder
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.math.roundToInt
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private enum class DialogSheetAnchor {
-    COLLAPSED,
-    EXPANDED,
-}
-
+/**
+ * Stage R1 main screen:
+ * - Pure #000000 OLED canvas, #0E131B (90%) surfaces, 1.dp bevel, #2CE6FF accent
+ * - Top status capsule `model • LiteRT` (green ready, amber loading, gray unloaded) + Settings icon
+ * - Prominent OFF-GRID (green ONLY when Phone + Offline TTS), Online Voice & PC badges
+ * - Lifecycle-aware 220.dp CognitiveOrb driven strictly by real engine/STT/TTS state
+ * - Quiet response snippet when active (R2 swipe sheet comes next)
+ * - Bottom capsule: `+` (real modes/Memory only — zero 1.1 placeholders), input, TTS toggle, Mic/Send/Stop
+ */
 @Composable
 fun MainOrbScreen(
     viewModel: BenchmarkViewModel,
     onOpenSettings: () -> Unit,
+    onOpenMemory: () -> Unit,
     modifier: Modifier = Modifier,
-    voiceInputEnabled: Boolean = true,
-    onAttachRagFile: (fileName: String, content: String) -> Unit = { _, _ -> },
-    onPlusClick: () -> Unit = {},
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
-    val listState = rememberLazyListState()
 
-    var showQuickModelDialog by rememberSaveable { mutableStateOf(false) }
-    var isPlusRotated by rememberSaveable { mutableStateOf(false) }
-    var telemetrySnapshot by remember { mutableStateOf(DeviceTelemetrySnapshot()) }
+    var showModelDialog by rememberSaveable { mutableStateOf(false) }
+    var showPlusMenu by rememberSaveable { mutableStateOf(false) }
 
-    // UI-side conversation log synced cleanly with BenchmarkViewModel without modifying VM internals
-    val chatMessages = remember { mutableStateListOf<OrbChatMessage>() }
-    var nextMsgId by remember { mutableLongStateOf(1L) }
-    var lastObservedResponse by remember { mutableStateOf("") }
-    var lastObservedGenerating by remember { mutableStateOf(false) }
-    var activeAssistantMsgId by remember { mutableStateOf<Long?>(null) }
-
-    val recordUserMessageAndSend: (String) -> Unit = { explicitText ->
-        val trimmed = explicitText.trim()
-        if (trimmed.isNotEmpty()) {
-            chatMessages.add(OrbChatMessage(id = nextMsgId++, isUser = true, text = trimmed))
-            activeAssistantMsgId = null
-            lastObservedResponse = ""
-            viewModel.updatePrompt(trimmed)
-            viewModel.sendPrompt()
-        }
-    }
-
-    // Track voice auto-sends or quick action responses triggered by BenchmarkViewModel
-    LaunchedEffect(
-        uiState.responseText,
-        uiState.isGenerating,
-        uiState.lastResponseFromQuickAction,
-        uiState.lastResponseBadge,
-    ) {
-        val currentText = uiState.responseText
-        val generating = uiState.isGenerating
-        val caption = buildMetricCaption(uiState)
-
-        val responseStarted = currentText != lastObservedResponse && currentText.isNotEmpty()
-        val generationStarted = generating && !lastObservedGenerating
-
-        if (generationStarted && activeAssistantMsgId == null) {
-            val id = nextMsgId++
-            chatMessages.add(
-                OrbChatMessage(
-                    id = id,
-                    isUser = false,
-                    text = currentText,
-                    metricCaption = null,
-                    isStreaming = true,
-                ),
-            )
-            activeAssistantMsgId = id
-        } else if (responseStarted || (generating && activeAssistantMsgId != null)) {
-            val targetId = activeAssistantMsgId
-            if (targetId != null) {
-                val idx = chatMessages.indexOfFirst { it.id == targetId }
-                if (idx >= 0) {
-                    chatMessages[idx] = chatMessages[idx].copy(
-                        text = currentText,
-                        metricCaption = if (generating) null else caption,
-                        isStreaming = generating,
-                    )
-                }
-            } else {
-                val id = nextMsgId++
-                chatMessages.add(
-                    OrbChatMessage(
-                        id = id,
-                        isUser = false,
-                        text = currentText,
-                        metricCaption = if (generating) null else caption,
-                        isStreaming = generating,
-                    ),
-                )
-                activeAssistantMsgId = if (generating) id else null
-            }
-        } else if (!generating && lastObservedGenerating && activeAssistantMsgId != null) {
-            val idx = chatMessages.indexOfFirst { it.id == activeAssistantMsgId }
-            if (idx >= 0) {
-                chatMessages[idx] = chatMessages[idx].copy(
-                    text = currentText.ifEmpty { chatMessages[idx].text },
-                    metricCaption = caption,
-                    isStreaming = false,
-                )
-            }
-            activeAssistantMsgId = null
-        }
-
-        lastObservedResponse = currentText
-        lastObservedGenerating = generating
-    }
-
-    // Voice input setup (identical Vosk + Android SpeechRecognizer flow as BenchmarkScreen)
+    // Voice input wiring (Vosk + Android SpeechRecognizer, identical to BenchmarkScreen)
     val micDeniedMsg = stringResource(R.string.msg_mic_permission_denied)
     val androidSttUnavailableMsg = stringResource(R.string.msg_android_stt_unavailable)
     val voskRecorderFailedMsg = stringResource(R.string.msg_vosk_recorder_failed)
@@ -272,13 +173,7 @@ fun MainOrbScreen(
         VoskAudioRecorder(
             scope = scope,
             onRmsChanged = { rmsDb -> viewModel.updateVoiceRms(rmsDb) },
-            onFinished = { sid, spoken ->
-                if (spoken.isNotBlank() && uiState.sttState.autoSendVoice) {
-                    chatMessages.add(OrbChatMessage(id = nextMsgId++, isUser = true, text = spoken.trim()))
-                    activeAssistantMsgId = null
-                }
-                viewModel.completeVoiceSession(sid, spoken)
-            },
+            onFinished = { sid, spoken -> viewModel.completeVoiceSession(sid, spoken) },
         )
     }
 
@@ -313,10 +208,6 @@ fun MainOrbScreen(
             override fun onResults(results: Bundle?) {
                 val spokenText = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()?.trim().orEmpty()
-                if (spokenText.isNotEmpty() && uiState.sttState.autoSendVoice) {
-                    chatMessages.add(OrbChatMessage(id = nextMsgId++, isUser = true, text = spokenText))
-                    activeAssistantMsgId = null
-                }
                 viewModel.completeVoiceSession(activeMicSessionId.get(), spokenText)
             }
             override fun onPartialResults(partialResults: Bundle?) {}
@@ -386,23 +277,8 @@ fun MainOrbScreen(
         if (granted) startSelectedStt() else viewModel.notifyMessage(micDeniedMsg)
     }
 
-    val ragFilePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri != null) {
-            val loaded = readTextDocumentFromUri(context, uri)
-            if (loaded != null) {
-                onAttachRagFile(loaded.first, loaded.second)
-            } else {
-                viewModel.notifyMessage("Не удалось прочитать текстовый файл.")
-            }
-        }
-    }
-
     val onMicClick: () -> Unit = {
-        if (!voiceInputEnabled) {
-            viewModel.notifyMessage("Голосовой ввод отключён в настройках.")
-        } else if (uiState.sttState.isListening) {
+        if (uiState.sttState.isListening) {
             stopMicImmediate(false)
         } else {
             val granted = ContextCompat.checkSelfPermission(
@@ -421,33 +297,10 @@ fun MainOrbScreen(
         }
     }
 
-    // AnchoredDraggable state controlling the expandable dialog sheet
-    val density = LocalDensity.current
-    val sheetState = remember {
-        AnchoredDraggableState(initialValue = DialogSheetAnchor.COLLAPSED)
-    }
-    val flingBehavior = AnchoredDraggableDefaults.flingBehavior(
-        state = sheetState,
-        positionalThreshold = { totalDistance -> totalDistance * 0.35f },
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = Spring.StiffnessMediumLow,
-        ),
-    )
-
-    BackHandler(enabled = isPlusRotated) {
-        isPlusRotated = false
-    }
-
-    BackHandler(enabled = !isPlusRotated && sheetState.currentValue == DialogSheetAnchor.EXPANDED) {
-        scope.launch { sheetState.animateTo(DialogSheetAnchor.COLLAPSED) }
-    }
-
-    // Online TTS consent dialog preserved from BenchmarkScreen
     if (uiState.showOnlineTtsConsentDialog) {
         AlertDialog(
             onDismissRequest = viewModel::cancelEnableOnlineTts,
-            containerColor = Color(0xFF0E131B),
+            containerColor = ObsidianSurface,
             title = { Text(stringResource(R.string.tts_online_consent_title), color = TextPrimary) },
             text = { Text(stringResource(R.string.tts_online_consent_message), color = TextSecondary) },
             confirmButton = {
@@ -473,10 +326,10 @@ fun MainOrbScreen(
         )
     }
 
-    if (showQuickModelDialog) {
+    if (showModelDialog) {
         OrbQuickModelDialog(
             uiState = uiState,
-            onDismiss = { showQuickModelDialog = false },
+            onDismiss = { showModelDialog = false },
             onSelectMode = viewModel::selectChatMode,
             onAssignModel = viewModel::assignModelToCurrentMode,
             onSelectBackend = viewModel::selectBackend,
@@ -490,237 +343,146 @@ fun MainOrbScreen(
 
     val coreState = resolveCoreState(uiState)
     val audioLevel = normalizeRmsToAudioLevel(uiState.sttState.voiceRmsDb)
+    val isOffGridStrict = uiState.chatTarget == ChatTarget.PHONE && !uiState.ttsState.isOnlineVoiceMode
 
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(OledBlack)
-            .windowInsetsPadding(WindowInsets.safeDrawing),
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .imePadding(),
     ) {
-        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-            val totalHeightPx = with(density) { maxHeight.toPx() }
-            val topBarReservePx = with(density) { 56.dp.toPx() }
-            val collapsedVisiblePx = with(density) { 94.dp.toPx() }
-            val expandedOffsetPx = topBarReservePx
-            val collapsedOffsetPx = (totalHeightPx - collapsedVisiblePx).coerceAtLeast(expandedOffsetPx + 1f)
-            val travelRangePx = (collapsedOffsetPx - expandedOffsetPx).coerceAtLeast(1f)
-
-            SideEffect {
-                sheetState.updateAnchors(
-                    DraggableAnchors {
-                        DialogSheetAnchor.EXPANDED at expandedOffsetPx
-                        DialogSheetAnchor.COLLAPSED at collapsedOffsetPx
-                    },
-                )
-            }
-
-            val expandProgress by remember(expandedOffsetPx, travelRangePx) {
-                derivedStateOf {
-                    val current = sheetState.offset
-                    if (current.isNaN()) {
-                        if (sheetState.currentValue == DialogSheetAnchor.EXPANDED) 1f else 0f
-                    } else {
-                        ((collapsedOffsetPx - current) / travelRangePx).coerceIn(0f, 1f)
-                    }
-                }
-            }
-
-            // Poll RAM & SoC/battery temperature ONLY while the sheet is meaningfully open
-            LaunchedEffect(expandProgress > 0.35f) {
-                if (expandProgress > 0.35f) {
-                    while (true) {
-                        telemetrySnapshot = readDeviceTelemetrySnapshot(context)
-                        delay(2000L)
-                    }
-                }
-            }
-
-            // Auto-scroll to latest message when sheet is open and messages arrive
-            LaunchedEffect(chatMessages.size, uiState.responseText.length) {
-                if (chatMessages.isNotEmpty() && expandProgress > 0.5f) {
-                    val last = chatMessages.lastIndex
-                    if (listState.firstVisibleItemIndex >= (last - 2).coerceAtLeast(0)) {
-                        listState.scrollToItem(last)
-                    }
-                }
-            }
-
-            // 1. Top Bar: Centered status capsule + Right Settings button
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            // Top Bar: Centered `model • LiteRT` pill + Right Settings icon
             OrbTopBar(
                 uiState = uiState,
-                onStatusPillClick = { showQuickModelDialog = true },
+                onStatusPillClick = { showModelDialog = true },
                 onSettingsClick = onOpenSettings,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.TopCenter),
             )
 
-            // 2. Center CognitiveOrb — ZERO-LAG AUTO-PAUSE:
-            // Completely omitted from composition when expandProgress > 0.7f so 100% GPU is freed!
-            if (expandProgress <= 0.7f) {
-                val orbAlpha = (1f - (expandProgress / 0.7f)).coerceIn(0f, 1f)
-                val orbShiftDp = (-26f * expandProgress).dp
-                Box(
+            // Rule 4 & Rule 6: OFF-GRID green ONLY when Phone + Offline TTS; Online Voice & PC badges visible
+            MainStatusBadgesRow(
+                isOffGridStrict = isOffGridStrict,
+                isOnlineVoice = uiState.ttsState.isOnlineVoiceMode,
+                isPcTarget = uiState.chatTarget == ChatTarget.PC,
+            )
+
+            // Center zone: Lifecycle-aware 220.dp Canvas orb + subtle active response card
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
                     modifier = Modifier
-                        .align(Alignment.Center)
-                        .offset(y = orbShiftDp - 14.dp)
-                        .graphicsLayer { alpha = orbAlpha },
-                    contentAlignment = Alignment.Center,
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
                 ) {
                     CognitiveOrb(
                         state = coreState,
                         audioLevel = audioLevel,
                     )
+
+                    val hasResponseOrError = uiState.responseText.isNotBlank() ||
+                        uiState.isGenerating ||
+                        !uiState.lastErrorText.isNullOrBlank()
+                    if (hasResponseOrError) {
+                        MinimalResponseCard(
+                            responseText = uiState.responseText,
+                            errorText = uiState.lastErrorText,
+                            isGenerating = uiState.isGenerating,
+                            sourceBadge = when {
+                                uiState.lastResponseFromQuickAction -> stringResource(R.string.output_quick_action_badge)
+                                !uiState.lastResponseBadge.isNullOrBlank() -> uiState.lastResponseBadge
+                                else -> null
+                            },
+                            onClear = viewModel::clearOutput,
+                        )
+                    }
                 }
             }
 
-            // 3. Expandable Dialog Sheet + Pinned Bottom Input Dock
-            val sheetOffsetY = sheetState.offset.let {
-                if (it.isNaN()) collapsedOffsetPx else it.coerceIn(expandedOffsetPx, collapsedOffsetPx)
-            }
-            val sheetModifier = if (expandProgress > 0.08f) {
-                Modifier.obsidianSheetBevel(topCornerRadius = 24.dp)
-            } else {
-                Modifier
-            }
-
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .offset { IntOffset(0, sheetOffsetY.roundToInt()) }
-                    .then(sheetModifier)
-                    .imePadding(),
-            ) {
-                // Drag Handle (28.dp x 3.dp, alpha = 0.25f) — tap toggles expand/collapse
-                Box(
+            // Quiet actionable notice right above the bottom capsule (Rule 5 GPU fallback & TTS missing voice)
+            val gpuError = (uiState.engineState as? EngineState.Error)?.takeIf { it.offerCpuSwitch }
+            val ttsMissingOffline = uiState.ttsState.enabled && uiState.ttsState.hasVoiceIssue
+            AnimatedVisibility(visible = gpuError != null || ttsMissingOffline) {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .anchoredDraggable(
-                            state = sheetState,
-                            orientation = Orientation.Vertical,
-                            flingBehavior = flingBehavior,
-                        )
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                        ) {
-                            scope.launch {
-                                val next = if (sheetState.currentValue == DialogSheetAnchor.EXPANDED) {
-                                    DialogSheetAnchor.COLLAPSED
-                                } else {
-                                    DialogSheetAnchor.EXPANDED
-                                }
-                                sheetState.animateTo(next)
-                            }
-                        }
-                        .padding(top = 10.dp, bottom = 6.dp)
-                        .testTag("sheet_drag_handle"),
-                    contentAlignment = Alignment.Center,
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(width = 28.dp, height = 3.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(Color.White.copy(alpha = 0.25f)),
-                    )
+                    if (gpuError != null) {
+                        QuietActionNotice(
+                            dotColor = AmberWarmup,
+                            text = "Ошибка GPU",
+                            actionLabel = "На CPU",
+                            testTag = "notice_gpu_switch_cpu",
+                            onAction = viewModel::switchToCpuAndLoad,
+                        )
+                    } else if (ttsMissingOffline) {
+                        QuietActionNotice(
+                            dotColor = AmberWarmup,
+                            text = "Офлайн-голос не найден",
+                            actionLabel = "Настроить",
+                            testTag = "notice_tts_settings",
+                            onAction = viewModel::openTtsSettings,
+                        )
+                    }
                 }
+            }
 
-                // Expanded Sheet Header + LazyColumn History
-                if (expandProgress > 0.05f) {
-                    OrbDialogTelemetryHeader(
-                        telemetryLine = formatTelemetryLine(uiState, telemetrySnapshot),
-                        onCollapseClick = {
-                            scope.launch { sheetState.animateTo(DialogSheetAnchor.COLLAPSED) }
-                        },
-                        modifier = Modifier
-                            .graphicsLayer { alpha = expandProgress }
-                            .anchoredDraggable(
-                                state = sheetState,
-                                orientation = Orientation.Vertical,
-                                flingBehavior = flingBehavior,
-                            ),
-                    )
+            // Bottom capsule: `+`, text field, TTS toggle, Mic / Send / Stop
+            val isQuickCommand = remember(uiState.promptText) {
+                VoiceCommandInterceptor.parse(uiState.promptText) != null
+            }
+            val canSend = !uiState.isGenerating &&
+                (uiState.chatTarget == ChatTarget.PC || uiState.isEngineLoaded || isQuickCommand)
 
-                    OrbChatHistoryList(
-                        messages = chatMessages,
-                        listState = listState,
-                        modifier = Modifier
-                            .weight(1f)
-                            .graphicsLayer { alpha = expandProgress },
-                    )
-                }
-
-                // Bottom Input Dock (single floating capsule in collapsed state, pinned at bottom when expanded)
-                val isQuickCommand = remember(uiState.promptText) {
-                    VoiceCommandInterceptor.parse(uiState.promptText) != null
-                }
-                val canSend = !uiState.isGenerating &&
-                    (uiState.chatTarget == ChatTarget.PC || uiState.isEngineLoaded || isQuickCommand)
-
-                BottomInputDock(
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 720.dp)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+            ) {
+                BottomCapsuleBar(
                     promptText = uiState.promptText,
+                    activeMode = uiState.activeMode,
                     isListening = uiState.sttState.isListening,
                     isGenerating = uiState.isGenerating,
                     isSpeaking = uiState.ttsState.isSpeaking,
                     ttsEnabled = uiState.ttsState.enabled,
                     canSend = canSend,
-                    isPlusRotated = isPlusRotated,
-                    onPlusClick = {
-                        isPlusRotated = !isPlusRotated
-                        onPlusClick()
-                    },
+                    showPlusMenu = showPlusMenu,
+                    onTogglePlusMenu = { showPlusMenu = !showPlusMenu },
+                    onDismissPlusMenu = { showPlusMenu = false },
+                    onSelectMode = viewModel::selectChatMode,
+                    onOpenMemory = onOpenMemory,
                     onPromptChange = viewModel::updatePrompt,
                     onToggleTts = { viewModel.setTtsEnabled(!uiState.ttsState.enabled) },
                     onMicClick = onMicClick,
-                    onSend = {
-                        val text = uiState.promptText.trim()
-                        if (text.isNotEmpty()) {
-                            recordUserMessageAndSend(text)
-                            scope.launch { sheetState.animateTo(DialogSheetAnchor.EXPANDED) }
-                        }
-                    },
+                    onSend = viewModel::sendPrompt,
                     onStop = {
                         stopMicImmediate(true)
                         viewModel.stopGeneration()
                     },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(
-                            start = 14.dp,
-                            end = 14.dp,
-                            top = if (expandProgress > 0.05f) 4.dp else 0.dp,
-                            bottom = 14.dp,
-                        ),
                 )
             }
-
-            // Stage 3: Floating '+' Mode & Target Popover rendered above BottomInputDock (no blur)
-            ModePopoverOverlay(
-                visible = isPlusRotated,
-                activeMode = uiState.activeMode,
-                chatTarget = uiState.chatTarget,
-                isGenerating = uiState.isGenerating,
-                isTransferring = uiState.isTransferring,
-                onSelectMode = viewModel::selectChatMode,
-                onSelectTarget = viewModel::selectChatTarget,
-                onAttachFileClick = {
-                    ragFilePickerLauncher.launch(
-                        arrayOf("text/*", "application/json", "application/xml"),
-                    )
-                },
-                onDismiss = { isPlusRotated = false },
-                modifier = Modifier.fillMaxSize(),
-            )
-
-            // Snackbars rendered above collapsed dock
-            SnackbarHost(
-                hostState = snackbarHostState,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(bottom = 96.dp, start = 16.dp, end = 16.dp),
-            )
         }
+
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 86.dp, start = 16.dp, end = 16.dp),
+        )
     }
 }
 
@@ -729,7 +491,6 @@ private fun OrbTopBar(
     uiState: BenchmarkUiState,
     onStatusPillClick: () -> Unit,
     onSettingsClick: () -> Unit,
-    modifier: Modifier = Modifier,
 ) {
     val dotColor = when {
         uiState.engineState is EngineState.Loading ||
@@ -742,20 +503,17 @@ private fun OrbTopBar(
     }
 
     val statusText = when {
-        uiState.engineState is EngineState.Loading -> "Прогрев…"
-        uiState.chatTarget == ChatTarget.PC -> "PC Agent • LAN"
-        else -> {
-            val shortName = formatShortModelName(uiState.modelSpec.displayName)
-            "$shortName • ${uiState.selectedBackend.label}"
-        }
+        uiState.engineState is EngineState.Loading -> "Загрузка • LiteRT"
+        uiState.chatTarget == ChatTarget.PC -> "PC Agent • ПК"
+        else -> "${shortModelLabel(uiState.modelSpec.displayName)} • LiteRT"
     }
 
     Box(
-        modifier = modifier
+        modifier = Modifier
+            .fillMaxWidth()
             .height(52.dp)
             .padding(horizontal = 8.dp),
     ) {
-        // Centered compact status capsule (height = 32.dp, minimum 48.dp touch target)
         Box(
             modifier = Modifier
                 .align(Alignment.Center)
@@ -787,7 +545,6 @@ private fun OrbTopBar(
             }
         }
 
-        // Top-right Settings icon (alpha = 0.65f, 48.dp touch target)
         IconButton(
             onClick = onSettingsClick,
             modifier = Modifier
@@ -807,60 +564,322 @@ private fun OrbTopBar(
 }
 
 @Composable
-private fun BottomInputDock(
+private fun MainStatusBadgesRow(
+    isOffGridStrict: Boolean,
+    isOnlineVoice: Boolean,
+    isPcTarget: Boolean,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (isOffGridStrict) {
+            StatusPillBadge(
+                dotColor = EmeraldReady,
+                text = "OFF-GRID",
+                textColor = EmeraldReady,
+                testTag = "badge_off_grid",
+            )
+        }
+        if (isPcTarget) {
+            StatusPillBadge(
+                dotColor = AmberWarmup,
+                text = stringResource(R.string.status_pc_mode),
+                textColor = AmberWarmup,
+                icon = Icons.Rounded.DesktopWindows,
+                testTag = "badge_pc_mode",
+            )
+        }
+        if (isOnlineVoice) {
+            StatusPillBadge(
+                dotColor = AmberWarmup,
+                text = stringResource(R.string.tts_online_badge),
+                textColor = AmberWarmup,
+                icon = Icons.Rounded.Cloud,
+                testTag = "online_voice_chat_badge",
+            )
+        }
+    }
+}
+
+@Composable
+private fun StatusPillBadge(
+    dotColor: Color,
+    text: String,
+    textColor: Color,
+    testTag: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector? = null,
+) {
+    Row(
+        modifier = Modifier
+            .height(22.dp)
+            .clip(RoundedCornerShape(11.dp))
+            .background(ObsidianSurface90)
+            .border(0.8.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(11.dp))
+            .padding(horizontal = 9.dp)
+            .testTag(testTag),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = textColor,
+                modifier = Modifier.size(12.dp),
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(5.dp)
+                    .clip(CircleShape)
+                    .background(dotColor),
+            )
+        }
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 10.sp,
+                letterSpacing = 0.4.sp,
+            ),
+            color = textColor,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun QuietActionNotice(
+    dotColor: Color,
+    text: String,
+    actionLabel: String,
+    testTag: String,
+    onAction: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .heightIn(min = 24.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(ObsidianSurface90)
+            .border(0.8.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(12.dp))
+            .padding(start = 10.dp, end = 4.dp)
+            .testTag(testTag),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(5.dp)
+                .clip(CircleShape)
+                .background(dotColor),
+        )
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+            color = Color(0xFF94A3B8),
+            maxLines = 1,
+        )
+        Box(
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(onClick = onAction)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = actionLabel,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                color = BioluminescentCyan,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun MinimalResponseCard(
+    responseText: String,
+    errorText: String?,
+    isGenerating: Boolean,
+    sourceBadge: String?,
+    onClear: () -> Unit,
+) {
+    val display = responseText.ifBlank { errorText.orEmpty() }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .widthIn(max = 560.dp)
+            .heightIn(max = 172.dp)
+            .obsidianBevel(cornerRadius = 16.dp)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = when {
+                    isGenerating -> "Ответ…"
+                    !sourceBadge.isNullOrBlank() -> sourceBadge
+                    responseText.isBlank() && !errorText.isNullOrBlank() -> "Ошибка"
+                    else -> "Ответ"
+                },
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                color = if (responseText.isBlank() && !errorText.isNullOrBlank()) CrimsonOffline else TextSecondary,
+            )
+            if (!isGenerating && responseText.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(CircleShape)
+                        .clickable(onClick = onClear)
+                        .padding(4.dp)
+                        .testTag("clear_output_button"),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Очистить ответ",
+                        tint = TextMuted,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+        }
+
+        SelectionContainer {
+            Text(
+                text = display.ifEmpty { "Обработка запроса…" },
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (responseText.isBlank() && !errorText.isNullOrBlank()) CrimsonOffline else TextPrimary,
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .testTag("response_output_text"),
+            )
+        }
+    }
+}
+
+@Composable
+private fun BottomCapsuleBar(
     promptText: String,
+    activeMode: ChatMode,
     isListening: Boolean,
     isGenerating: Boolean,
     isSpeaking: Boolean,
     ttsEnabled: Boolean,
     canSend: Boolean,
-    isPlusRotated: Boolean,
-    onPlusClick: () -> Unit,
+    showPlusMenu: Boolean,
+    onTogglePlusMenu: () -> Unit,
+    onDismissPlusMenu: () -> Unit,
+    onSelectMode: (ChatMode) -> Unit,
+    onOpenMemory: () -> Unit,
     onPromptChange: (String) -> Unit,
     onToggleTts: () -> Unit,
     onMicClick: () -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
-    modifier: Modifier = Modifier,
 ) {
-    val plusRotation by animateFloatAsState(
-        targetValue = if (isPlusRotated) 45f else 0f,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
-            stiffness = Spring.StiffnessMedium,
-        ),
-        label = "plus_rotation",
-    )
-
     val actionMode = when {
-        isGenerating || isSpeaking || isListening -> DockActionMode.STOP
-        promptText.isNotBlank() -> DockActionMode.SEND
-        else -> DockActionMode.MIC
+        isGenerating || isSpeaking || isListening -> CapsuleActionMode.STOP
+        promptText.isNotBlank() -> CapsuleActionMode.SEND
+        else -> CapsuleActionMode.MIC
     }
 
     Row(
-        modifier = modifier
+        modifier = Modifier
+            .fillMaxWidth()
             .heightIn(min = 56.dp)
             .obsidianBevel(cornerRadius = 28.dp)
             .padding(horizontal = 4.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // Left: '+' button (rotates 45° smoothly; Stage 3 popover callback)
-        IconButton(
-            onClick = onPlusClick,
-            modifier = Modifier.testTag("dock_plus_button"),
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Add,
-                contentDescription = "Режимы и вложения",
-                tint = if (isPlusRotated) BioluminescentCyan else TextSecondary,
-                modifier = Modifier
-                    .size(22.dp)
-                    .rotate(plusRotation),
-            )
+        // Left: '+' menu with REAL implemented modes & Memory only (no 1.1 placeholders)
+        Box {
+            IconButton(
+                onClick = onTogglePlusMenu,
+                modifier = Modifier.testTag("dock_plus_button"),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Add,
+                    contentDescription = "Режимы и память",
+                    tint = if (showPlusMenu) BioluminescentCyan else TextSecondary,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+            DropdownMenu(
+                expanded = showPlusMenu,
+                onDismissRequest = onDismissPlusMenu,
+                containerColor = ObsidianSurface,
+            ) {
+                ChatMode.entries.forEach { mode ->
+                    val isSelected = activeMode == mode
+                    DropdownMenuItem(
+                        enabled = !isGenerating,
+                        text = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(if (isSelected) BioluminescentCyan else Color.Transparent),
+                                )
+                                Text(
+                                    text = mode.label,
+                                    color = if (isSelected) TextPrimary else TextSecondary,
+                                )
+                            }
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = when (mode) {
+                                    ChatMode.CHAT -> Icons.Rounded.ChatBubbleOutline
+                                    ChatMode.REASONING -> Icons.Rounded.Psychology
+                                    ChatMode.CODE -> Icons.Rounded.Code
+                                },
+                                contentDescription = null,
+                                tint = if (isSelected) BioluminescentCyan else TextSecondary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        },
+                        onClick = {
+                            onDismissPlusMenu()
+                            onSelectMode(mode)
+                        },
+                        modifier = Modifier.testTag("plus_mode_${mode.name.lowercase()}"),
+                    )
+                }
+                HorizontalDivider(color = TitaniumBorder)
+                DropdownMenuItem(
+                    text = { Text(text = "Память", color = TextPrimary) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Psychology,
+                            contentDescription = null,
+                            tint = BioluminescentCyan,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    onClick = {
+                        onDismissPlusMenu()
+                        onOpenMemory()
+                    },
+                    modifier = Modifier.testTag("plus_open_memory"),
+                )
+            }
         }
 
-        // Center: BasicTextField with IME support and Russian placeholder
+        // Center: Text field
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -889,9 +908,7 @@ private fun BottomInputDock(
                 maxLines = 4,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                 keyboardActions = KeyboardActions(
-                    onSend = {
-                        if (canSend && promptText.isNotBlank()) onSend()
-                    },
+                    onSend = { if (canSend && promptText.isNotBlank()) onSend() },
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -899,7 +916,7 @@ private fun BottomInputDock(
             )
         }
 
-        // Right: Instant TTS Mute/Unmute toggle
+        // Right: TTS toggle
         IconButton(
             onClick = onToggleTts,
             modifier = Modifier.testTag("dock_tts_toggle_button"),
@@ -916,36 +933,46 @@ private fun BottomInputDock(
             )
         }
 
-        // Right: Mic -> Send -> Stop animated action button
+        // Right: Mic / Send / Stop
         AnimatedContent(
             targetState = actionMode,
             transitionSpec = {
-                (fadeIn(tween(140)) + scaleIn(initialScale = 0.82f)) togetherWith
-                    (fadeOut(tween(120)) + scaleOut(targetScale = 0.82f))
+                (fadeIn(tween(140)) + scaleIn(initialScale = 0.84f)) togetherWith
+                    (fadeOut(tween(120)) + scaleOut(targetScale = 0.84f))
             },
-            label = "dock_action_icon",
+            label = "capsule_action_mode",
         ) { mode ->
             when (mode) {
-                DockActionMode.STOP -> IconButton(
-                    onClick = onStop,
-                    modifier = Modifier.testTag("dock_stop_button"),
+                CapsuleActionMode.STOP -> Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(CrimsonOffline.copy(alpha = 0.22f))
+                        .border(0.8.dp, CrimsonOffline.copy(alpha = 0.55f), RoundedCornerShape(18.dp))
+                        .clickable(onClick = onStop)
+                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                        .testTag("dock_stop_button"),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(CrimsonOffline.copy(alpha = 0.20f)),
-                        contentAlignment = Alignment.Center,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Stop,
                             contentDescription = "Стоп",
                             tint = CrimsonOffline,
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "Стоп",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                            color = CrimsonOffline,
+                            maxLines = 1,
                         )
                     }
                 }
-                DockActionMode.SEND -> IconButton(
+                CapsuleActionMode.SEND -> IconButton(
                     onClick = onSend,
                     enabled = canSend,
                     modifier = Modifier.testTag("dock_send_button"),
@@ -967,7 +994,7 @@ private fun BottomInputDock(
                         )
                     }
                 }
-                DockActionMode.MIC -> IconButton(
+                CapsuleActionMode.MIC -> IconButton(
                     onClick = onMicClick,
                     modifier = Modifier.testTag("dock_mic_button"),
                 ) {
@@ -983,58 +1010,15 @@ private fun BottomInputDock(
     }
 }
 
-private enum class DockActionMode {
+private enum class CapsuleActionMode {
     MIC,
     SEND,
     STOP,
 }
 
-private fun formatShortModelName(displayName: String): String {
+private fun shortModelLabel(displayName: String): String {
     return displayName
         .replace(" IT", "", ignoreCase = true)
         .replace(" 0.8B", "", ignoreCase = true)
         .trim()
-}
-
-private fun formatTelemetryLine(
-    uiState: BenchmarkUiState,
-    snapshot: DeviceTelemetrySnapshot,
-): String {
-    val metrics = uiState.metrics
-    val speedStr = computeTokensPerSecond(metrics.responseCharCount, metrics.totalGenerationMs)
-        ?.let { String.format(Locale.US, "%.0f t/s", it) }
-        ?: "— t/s"
-
-    val usedTok = (metrics.promptCharCount + metrics.responseCharCount) / 4
-    val limitTok = metrics.maxOutputToken ?: uiState.activeMode.generationConfig.maxOutputToken
-    val ctxStr = "CTX $usedTok/$limitTok"
-
-    val ramStr = if (snapshot.usedRamGb != null && snapshot.totalRamGb != null) {
-        String.format(Locale.US, "RAM %.1f/%.1fG", snapshot.usedRamGb, snapshot.totalRamGb)
-    } else {
-        "RAM —"
-    }
-
-    val tempStr = snapshot.tempCelsius?.let {
-        String.format(Locale.US, "%.1f°C", it)
-    } ?: "—°C"
-
-    return "$speedStr • $ctxStr • $ramStr • $tempStr"
-}
-
-private fun buildMetricCaption(uiState: BenchmarkUiState): String {
-    if (uiState.lastResponseFromQuickAction) {
-        return "Без модели"
-    }
-    val metrics = uiState.metrics
-    val tps = computeTokensPerSecond(metrics.responseCharCount, metrics.totalGenerationMs)
-        ?.let { String.format(Locale.US, "%.0f t/s", it) }
-    val backend = uiState.lastResponseBadge ?: metrics.actualBackend ?: uiState.selectedBackend.label
-    return listOfNotNull(tps, backend).joinToString(" • ")
-}
-
-private fun computeTokensPerSecond(responseChars: Int, totalMs: Long?): Double? {
-    if (totalMs == null || totalMs <= 0L || responseChars <= 0) return null
-    val estTokens = responseChars / 4.0
-    return estTokens / (totalMs / 1000.0)
 }

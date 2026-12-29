@@ -2,20 +2,19 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Sovereign Shell S — OLED Tactical Interceptor Design System (Stage 1 Redesign)
+// Sovereign Shell S — Stage R1 OLED Palette
 val OledBlack = Color(0xFF000000)
 val ObsidianSurface = Color(0xFF0E131B)
-val ObsidianSheetBg = Color(0xFF0A0E15)
-val ObsidianGradientTop = Color(0xEB131924)    // #131924 @ ~0.92f
-val ObsidianGradientBottom = Color(0xEB0B0F17) // #0B0F17 @ ~0.92f
-val ObsidianCodeBg = Color(0xFF070A10)
-val TitaniumBevelTop = Color(0x2EFFFFFF)
-val TitaniumBorder = Color(0x1AFFFFFF)
-val BioluminescentCyan = Color(0xFF2CE6FF)
-val EmeraldReady = Color(0xFF34D399)
-val AmberWarmup = Color(0xFFFBBF24)
-val SlateInactive = Color(0xFF64748B)
-val CrimsonOffline = Color(0xFFF87171)
+val ObsidianSurface90 = Color(0xE60E131B)      // #0E131B @ 90%
+val ObsidianGradientTop = Color(0xE6131924)    // subtle vertical bevel sheen @ 90%
+val ObsidianGradientBottom = Color(0xE60B0F17) // #0B0F17 @ 90%
+val TitaniumBevelTop = Color(0x2EFFFFFF)       // 1dp top bevel highlight
+val TitaniumBorder = Color(0x1AFFFFFF)         // 1dp subtle hairline border
+val BioluminescentCyan = Color(0xFF2CE6FF)     // primary accent
+val EmeraldReady = Color(0xFF34D399)           // ready / OFF-GRID (phone + offline TTS)
+val AmberWarmup = Color(0xFFFBBF24)            // loading / thinking / warning
+val SlateInactive = Color(0xFF64748B)          // unloaded
+val CrimsonOffline = Color(0xFFF87171)         // error / stop
 
 // Dark theme palette (OLED Obsidian)
 val GraphiteBackground = OledBlack
