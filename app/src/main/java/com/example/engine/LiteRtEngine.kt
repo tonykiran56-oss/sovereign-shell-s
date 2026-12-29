@@ -201,6 +201,10 @@ class LiteRtEngine(
     }
   }
 
+  override fun resetConversation() {
+    conversationNeedsReset.set(true)
+  }
+
   override suspend fun close() = withContext(Dispatchers.IO) {
     lifecycleMutex.withLock {
       closeInternalLocked()

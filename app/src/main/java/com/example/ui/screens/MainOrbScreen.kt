@@ -739,14 +739,21 @@ fun MainOrbScreen(
             }
         }
 
-        // Stage R2 Expandable Dialog Sheet overlay
+        // Stage R2/R4 Expandable Dialog Sheet overlay
         if (isSheetVisible) {
             OrbDialogSheet(
                 uiState = uiState,
                 batteryTempCelsius = batteryTempCelsius,
                 modelLabel = modelShortLabel,
+                isSheetOpen = sheetProgress.value > 0.05f,
                 headerDragModifier = closeSwipeModifier,
                 onClose = closeSheet,
+                onNewChat = viewModel::startNewChat,
+                onClearChat = viewModel::clearCurrentChat,
+                onOpenChat = viewModel::openChat,
+                onDeleteChat = viewModel::deleteChat,
+                onDeleteAllChats = viewModel::deleteAllChats,
+                onRefreshHistory = viewModel::refreshChatThreads,
                 onCopiedMessage = { msg -> viewModel.notifyMessage(msg) },
                 bottomCapsule = {
                     if (sheetProgress.value >= 0.5f) {

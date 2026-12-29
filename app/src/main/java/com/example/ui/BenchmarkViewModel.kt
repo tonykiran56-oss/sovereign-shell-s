@@ -22,6 +22,7 @@ import com.example.audio.SttUiState
 import com.example.audio.TtsUiState
 import com.example.audio.TtsVoiceMode
 import com.example.audio.VoiceSessionController
+import com.example.data.ChatHistoryDatabaseHelper
 import com.example.data.MemoryDatabaseHelper
 import com.example.data.ModelCatalog
 import com.example.data.ModelManager
@@ -35,12 +36,16 @@ import com.example.model.AboutReportFormatter
 import com.example.model.BackendPolicy
 import com.example.model.BenchmarkMetrics
 import com.example.model.BenchmarkReportFormatter
+import com.example.model.ChatContextBudgetHelper
 import com.example.model.ChatMessageSource
 import com.example.model.ChatMode
 import com.example.model.ChatSessionTurn
 import com.example.model.ChatTarget
+import com.example.model.ChatThreadSummary
 import com.example.model.ComputeBackend
+import com.example.model.ContextUsageSnapshot
 import com.example.model.DeviceInfo
+import com.example.model.DeviceRamHelper
 import com.example.model.DownloadProgressState
 import com.example.model.EngineState
 import com.example.model.FolderModelEntry
@@ -88,7 +93,11 @@ data class BenchmarkUiState(
   val promptText: String = "",
   val lastSentPrompt: String = "",
   val responseText: String = "",
+  val activeChatId: String = "",
   val sessionHistory: List<ChatSessionTurn> = emptyList(),
+  val chatThreads: List<ChatThreadSummary> = emptyList(),
+  val ctxUsage: ContextUsageSnapshot = ContextUsageSnapshot(usedTokens = 0, maxTokens = 2048),
+  val ctxIsApproximate: Boolean = true,
   val injectRagContext: Boolean = true,
   val lastRagChunkCount: Int = 0,
   val systemPrompt: String = "",
@@ -128,6 +137,10 @@ class BenchmarkViewModel(
   }
   private val modePrefs = application.applicationContext.getSharedPreferences(MODE_PREFS_NAME, Context.MODE_PRIVATE)
   private val memoryDb = MemoryDatabaseHelper(application.applicationContext)
+  private val chatHistoryDb = ChatHistoryDatabaseHelper(application.applicationContext)
+  @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+  private val chatDbDispatcher = Dispatchers.IO.limitedParallelism(1)
+  private val totalRamGb: Int = DeviceRamHelper.getTotalRamGb(application.applicationContext)
   private var llmEngine: LlmEngine = LiteRtEngine(application.applicationContext)
   private val pcClient = LlmNetworkClient()
   private var pcCommandSender: (
@@ -139,7 +152,9 @@ class BenchmarkViewModel(
   private val tokenStore = SecureTokenStore(application.applicationContext)
   private val ttsManager = StreamingTtsManager(application.applicationContext, viewModelScope)
   private val voiceSession = VoiceSessionController()
-  private val historySeq = AtomicLong(0L)
+  private val historySeq = AtomicLong(System.currentTimeMillis() * 1000L)
+  @Volatile
+  private var needsHistoryReplay: Boolean = false
   private var pendingQuickTurnId: Long? = null
   private val sttPrefs = application.applicationContext.getSharedPreferences(STT_PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -207,6 +222,18 @@ class BenchmarkViewModel(
         },
       ),
       systemPrompt = modePrefs.getString(KEY_SYSTEM_PROMPT, "").orEmpty(),
+      activeChatId = newChatId(),
+      ctxUsage = ChatContextBudgetHelper.estimateUsage(
+        nCtx = DeviceRamHelper.autoContextSizeForModel(
+          totalRamGb = totalRamGb,
+          modelFileName = initialSpec.fileName,
+          modelSizeBytes = initialSpec.expectedSizeBytes,
+        ),
+        systemPrompt = modePrefs.getString(KEY_SYSTEM_PROMPT, "").orEmpty(),
+        turns = emptyList(),
+        currentPrompt = "",
+        injectRagContext = true,
+      ),
       ttsState = ttsManager.state.value,
       sttState = readInitialSttState(application),
       chatTarget = initialChatTarget,
@@ -254,6 +281,7 @@ class BenchmarkViewModel(
     viewModelScope.launch {
       refreshVoskStateAndPreload()
     }
+    refreshChatThreads()
     if (!savedFolderUriString.isNullOrBlank()) {
       viewModelScope.launch {
         restoreSavedModelsFolder(savedFolderUriString)
@@ -1216,22 +1244,226 @@ class BenchmarkViewModel(
   }
 
   fun updatePrompt(text: String) {
-    _uiState.update { it.copy(promptText = text) }
+    _uiState.update { state -> withCtxUsage(state.copy(promptText = text)) }
   }
 
   fun toggleInjectRagContext() {
-    _uiState.update { it.copy(injectRagContext = !it.injectRagContext) }
+    _uiState.update { state -> withCtxUsage(state.copy(injectRagContext = !state.injectRagContext)) }
   }
 
   fun updateSystemPrompt(prompt: String) {
     modePrefs.edit().putString(KEY_SYSTEM_PROMPT, prompt).apply()
-    _uiState.update { it.copy(systemPrompt = prompt) }
+    _uiState.update { state -> withCtxUsage(state.copy(systemPrompt = prompt)) }
   }
 
   fun clearSystemPrompt() {
     modePrefs.edit().remove(KEY_SYSTEM_PROMPT).apply()
-    _uiState.update { it.copy(systemPrompt = "") }
+    _uiState.update { state -> withCtxUsage(state.copy(systemPrompt = "")) }
   }
+
+  fun refreshChatThreads() {
+    viewModelScope.launch {
+      val threads = withContext(chatDbDispatcher) {
+        chatHistoryDb.listChats()
+      }
+      _uiState.update { it.copy(chatThreads = threads) }
+    }
+  }
+
+  fun startNewChat() {
+    viewModelScope.launch {
+      stopGenerationAndWait()
+      needsHistoryReplay = false
+      llmEngine.resetConversation()
+      val nextChatId = newChatId()
+      val threads = withContext(chatDbDispatcher) { chatHistoryDb.listChats() }
+      _uiState.update { state ->
+        withCtxUsage(
+          state.copy(
+            activeChatId = nextChatId,
+            sessionHistory = emptyList(),
+            chatThreads = threads,
+            lastSentPrompt = "",
+            responseText = "",
+            lastRagChunkCount = 0,
+            lastResponseFromQuickAction = false,
+            lastResponseBadge = null,
+            lastErrorText = null,
+            metrics = state.metrics.copy(
+              timeToFirstTokenMs = null,
+              totalGenerationMs = null,
+              promptCharCount = 0,
+              responseCharCount = 0,
+              wasStoppedByUser = false,
+            ),
+          )
+        )
+      }
+    }
+  }
+
+  fun clearCurrentChat() {
+    viewModelScope.launch {
+      stopGenerationAndWait()
+      needsHistoryReplay = false
+      llmEngine.resetConversation()
+      val chatId = _uiState.value.activeChatId
+      val threads = withContext(chatDbDispatcher) {
+        chatHistoryDb.clearChat(chatId)
+        chatHistoryDb.listChats()
+      }
+      _uiState.update { state ->
+        withCtxUsage(
+          state.copy(
+            sessionHistory = emptyList(),
+            chatThreads = threads,
+            lastSentPrompt = "",
+            responseText = "",
+            lastRagChunkCount = 0,
+            lastResponseFromQuickAction = false,
+            lastResponseBadge = null,
+            lastErrorText = null,
+            transientMessage = "Чат очищен (memory.db не затронута).",
+            metrics = state.metrics.copy(
+              timeToFirstTokenMs = null,
+              totalGenerationMs = null,
+              promptCharCount = 0,
+              responseCharCount = 0,
+              wasStoppedByUser = false,
+            ),
+          )
+        )
+      }
+    }
+  }
+
+  fun openChat(chatId: String) {
+    viewModelScope.launch {
+      stopGenerationAndWait()
+      llmEngine.resetConversation()
+      val (turns, threads) = withContext(chatDbDispatcher) {
+        chatHistoryDb.loadTurns(chatId) to chatHistoryDb.listChats()
+      }
+      val maxTurnId = turns.maxOfOrNull { it.id } ?: 0L
+      if (maxTurnId >= historySeq.get()) {
+        historySeq.set(maxTurnId + 1L)
+      }
+      needsHistoryReplay = turns.isNotEmpty()
+      val lastTurn = turns.lastOrNull()
+      _uiState.update { state ->
+        withCtxUsage(
+          state.copy(
+            activeChatId = chatId,
+            sessionHistory = turns,
+            chatThreads = threads,
+            lastSentPrompt = lastTurn?.prompt.orEmpty(),
+            responseText = lastTurn?.response.orEmpty(),
+            lastResponseFromQuickAction = lastTurn?.badge == "БЫСТРОЕ ДЕЙСТВИЕ",
+            lastResponseBadge = lastTurn?.badge,
+            lastErrorText = lastTurn?.errorText,
+            lastRagChunkCount = 0,
+          )
+        )
+      }
+    }
+  }
+
+  fun deleteChat(chatId: String) {
+    viewModelScope.launch {
+      stopGenerationAndWait()
+      val deletingActive = _uiState.value.activeChatId == chatId
+      if (deletingActive) {
+        needsHistoryReplay = false
+        llmEngine.resetConversation()
+      }
+      val threads = withContext(chatDbDispatcher) {
+        chatHistoryDb.deleteChat(chatId)
+        chatHistoryDb.listChats()
+      }
+      _uiState.update { state ->
+        if (deletingActive) {
+          withCtxUsage(
+            state.copy(
+              activeChatId = newChatId(),
+              sessionHistory = emptyList(),
+              chatThreads = threads,
+              lastSentPrompt = "",
+              responseText = "",
+              lastRagChunkCount = 0,
+              lastResponseFromQuickAction = false,
+              lastResponseBadge = null,
+              lastErrorText = null,
+              transientMessage = "Чат удалён (memory.db не затронута).",
+            )
+          )
+        } else {
+          state.copy(
+            chatThreads = threads,
+            transientMessage = "Чат удалён (memory.db не затронута).",
+          )
+        }
+      }
+    }
+  }
+
+  fun deleteAllChats() {
+    viewModelScope.launch {
+      stopGenerationAndWait()
+      needsHistoryReplay = false
+      llmEngine.resetConversation()
+      withContext(chatDbDispatcher) {
+        chatHistoryDb.deleteAllChats()
+      }
+      _uiState.update { state ->
+        withCtxUsage(
+          state.copy(
+            activeChatId = newChatId(),
+            sessionHistory = emptyList(),
+            chatThreads = emptyList(),
+            lastSentPrompt = "",
+            responseText = "",
+            lastRagChunkCount = 0,
+            lastResponseFromQuickAction = false,
+            lastResponseBadge = null,
+            lastErrorText = null,
+            transientMessage = "Все чаты удалены (memory.db не затронута).",
+          )
+        )
+      }
+    }
+  }
+
+  private fun currentModelContextLimit(spec: ModelSpec): Int {
+    return DeviceRamHelper.autoContextSizeForModel(
+      totalRamGb = totalRamGb,
+      modelFileName = spec.fileName,
+      modelSizeBytes = spec.expectedSizeBytes,
+    )
+  }
+
+  private fun withCtxUsage(state: BenchmarkUiState): BenchmarkUiState {
+    val nCtx = currentModelContextLimit(state.modelSpec)
+    val usage = ChatContextBudgetHelper.estimateUsage(
+      nCtx = nCtx,
+      systemPrompt = state.systemPrompt,
+      turns = state.sessionHistory,
+      currentPrompt = state.promptText,
+      injectRagContext = state.injectRagContext,
+      lastRagChunkCount = state.lastRagChunkCount,
+    )
+    return state.copy(ctxUsage = usage, ctxIsApproximate = true)
+  }
+
+  private fun persistTurnAsync(chatId: String, turn: ChatSessionTurn?) {
+    if (turn == null) return
+    viewModelScope.launch(chatDbDispatcher) {
+      chatHistoryDb.upsertTurn(chatId, turn)
+      val threads = chatHistoryDb.listChats()
+      _uiState.update { it.copy(chatThreads = threads) }
+    }
+  }
+
+  private fun newChatId(): String = "chat_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}"
 
   fun dismissMissingModelNotice() {
     _uiState.update { it.copy(missingModelNoticeSpec = null) }
@@ -1664,7 +1896,9 @@ class BenchmarkViewModel(
 
   private fun showQuickActionReply(reply: String, speak: Boolean) {
     val quickTurnId = pendingQuickTurnId
+    val chatId = _uiState.value.activeChatId
     pendingQuickTurnId = null
+    var savedQuickTurn: ChatSessionTurn? = null
     _uiState.update { state ->
       val nextHistory = if (quickTurnId != null) {
         SessionChatHistory.finishTurn(
@@ -1677,13 +1911,19 @@ class BenchmarkViewModel(
       } else {
         state.sessionHistory
       }
-      state.copy(
-        responseText = reply,
-        lastResponseFromQuickAction = true,
-        transientMessage = reply,
-        sessionHistory = nextHistory,
+      if (quickTurnId != null) {
+        savedQuickTurn = nextHistory.lastOrNull { it.id == quickTurnId }
+      }
+      withCtxUsage(
+        state.copy(
+          responseText = reply,
+          lastResponseFromQuickAction = true,
+          transientMessage = reply,
+          sessionHistory = nextHistory,
+        )
       )
     }
+    persistTurnAsync(chatId, savedQuickTurn)
     if (speak) {
       val ttsSnapshot = ttsManager.state.value
       if (ttsSnapshot.enabled && ttsSnapshot.isRussianReady) {
@@ -1771,26 +2011,34 @@ class BenchmarkViewModel(
     val useRag = _uiState.value.injectRagContext
     val turnId = historySeq.incrementAndGet()
     val turnNowMs = System.currentTimeMillis()
+    val chatId = _uiState.value.activeChatId
+    val historySnapshotForReplay = if (needsHistoryReplay) _uiState.value.sessionHistory else emptyList()
+    val shouldReplayHistory = needsHistoryReplay && historySnapshotForReplay.isNotEmpty()
+    needsHistoryReplay = false
 
+    val appendedTurn = ChatSessionTurn(
+      id = turnId,
+      prompt = userPrompt,
+      source = ChatMessageSource.PHONE,
+      badge = activeMode.label,
+      isStreaming = true,
+      timestampMs = turnNowMs,
+    )
     _uiState.update {
-      it.copy(
-        promptText = "",
-        lastSentPrompt = userPrompt,
-        lastResponseFromQuickAction = false,
-        lastResponseBadge = null,
-        sessionHistory = SessionChatHistory.appendTurn(
-          history = it.sessionHistory,
-          id = turnId,
-          prompt = userPrompt,
-          source = ChatMessageSource.PHONE,
-          badge = activeMode.label,
-          isStreaming = true,
-          timestampMs = turnNowMs,
-        ),
+      withCtxUsage(
+        it.copy(
+          promptText = "",
+          lastSentPrompt = userPrompt,
+          lastResponseFromQuickAction = false,
+          lastResponseBadge = null,
+          sessionHistory = it.sessionHistory + appendedTurn,
+        )
       )
     }
+    persistTurnAsync(chatId, appendedTurn)
 
     val customSystemPrompt = _uiState.value.systemPrompt.trim()
+    val modelContextLimit = currentModelContextLimit(activeSpec)
     generationJob = viewModelScope.launch {
       val (ragPrompt, ragCount) = if (useRag) {
         withContext(Dispatchers.IO) {
@@ -1817,11 +2065,30 @@ class BenchmarkViewModel(
       } else {
         userPrompt to 0
       }
-      // Custom system prompt is applied ONLY in Phone mode (PC mode sends raw user command only).
-      val fullPrompt = if (customSystemPrompt.isNotEmpty()) {
-        "$customSystemPrompt\n\n$ragPrompt"
+      // Stage R4: When continuing an opened historical chat, replay ONLY the recent turns
+      // that fit within the model's context budget via ContextBudgetManager.
+      val replayPrefix = if (shouldReplayHistory) {
+        val selected = ChatContextBudgetHelper.selectHistoryForReplay(
+          nCtx = modelContextLimit,
+          systemPrompt = customSystemPrompt,
+          historyTurns = historySnapshotForReplay,
+          newUserPrompt = ragPrompt,
+          reservedOutputTokens = generationConfig.maxOutputToken,
+        )
+        ChatContextBudgetHelper.formatHistoryPrefix(selected)
       } else {
-        ragPrompt
+        ""
+      }
+      // Custom system prompt is applied ONLY in Phone mode (PC mode sends raw user command only).
+      val fullPrompt = buildString {
+        if (customSystemPrompt.isNotEmpty()) {
+          append(customSystemPrompt)
+          append("\n\n")
+        }
+        if (replayPrefix.isNotEmpty()) {
+          append(replayPrefix)
+        }
+        append(ragPrompt)
       }
 
       val promptLength = fullPrompt.length
@@ -1927,26 +2194,32 @@ class BenchmarkViewModel(
           EngineState.Unloaded
         }
         val finalResponse = accumulated.toString()
+        var finishedTurn: ChatSessionTurn? = null
         _uiState.update { state ->
-          state.copy(
-            engineState = nextEngineState,
-            sessionHistory = SessionChatHistory.finishTurn(
-              history = state.sessionHistory,
-              id = turnId,
-              response = finalResponse,
-              wasStopped = stoppedByUser,
-              errorText = errorMessage,
-            ),
-            metrics = state.metrics.copy(
-              timeToFirstTokenMs = firstTokenMs,
-              totalGenerationMs = totalMs,
-              promptCharCount = promptLength,
-              responseCharCount = accumulated.length,
-              actualBackend = activeBackend.label,
-              wasStoppedByUser = stoppedByUser,
-            ),
+          val nextHistory = SessionChatHistory.finishTurn(
+            history = state.sessionHistory,
+            id = turnId,
+            response = finalResponse,
+            wasStopped = stoppedByUser,
+            errorText = errorMessage,
+          )
+          finishedTurn = nextHistory.lastOrNull { it.id == turnId }
+          withCtxUsage(
+            state.copy(
+              engineState = nextEngineState,
+              sessionHistory = nextHistory,
+              metrics = state.metrics.copy(
+                timeToFirstTokenMs = firstTokenMs,
+                totalGenerationMs = totalMs,
+                promptCharCount = promptLength,
+                responseCharCount = accumulated.length,
+                actualBackend = activeBackend.label,
+                wasStoppedByUser = stoppedByUser,
+              ),
+            )
           )
         }
+        persistTurnAsync(chatId, finishedTurn)
       }
     }
   }
@@ -1985,24 +2258,28 @@ class BenchmarkViewModel(
     val authToken = resolveActivePcToken()
     val turnId = historySeq.incrementAndGet()
     val turnNowMs = System.currentTimeMillis()
+    val chatId = _uiState.value.activeChatId
+    val appendedTurn = ChatSessionTurn(
+      id = turnId,
+      prompt = userPrompt,
+      source = ChatMessageSource.PC,
+      badge = "PC AGENT",
+      isStreaming = true,
+      timestampMs = turnNowMs,
+    )
     _uiState.update {
-      it.copy(
-        promptText = "",
-        lastSentPrompt = userPrompt,
-        lastResponseFromQuickAction = false,
-        lastResponseBadge = "PC AGENT",
-        pcState = it.pcState.copy(errorMessage = null),
-        sessionHistory = SessionChatHistory.appendTurn(
-          history = it.sessionHistory,
-          id = turnId,
-          prompt = userPrompt,
-          source = ChatMessageSource.PC,
-          badge = "PC AGENT",
-          isStreaming = true,
-          timestampMs = turnNowMs,
-        ),
+      withCtxUsage(
+        it.copy(
+          promptText = "",
+          lastSentPrompt = userPrompt,
+          lastResponseFromQuickAction = false,
+          lastResponseBadge = "PC AGENT",
+          pcState = it.pcState.copy(errorMessage = null),
+          sessionHistory = it.sessionHistory + appendedTurn,
+        )
       )
     }
+    persistTurnAsync(chatId, appendedTurn)
 
     generationJob = viewModelScope.launch {
       // PC mode rule: `command` strictly contains ONLY the raw user text —
@@ -2137,29 +2414,35 @@ class BenchmarkViewModel(
       } finally {
         val totalMs = SystemClock.elapsedRealtime() - startMs
         val finalResponse = accumulated.toString()
+        var finishedTurn: ChatSessionTurn? = null
         _uiState.update { state ->
-          state.copy(
-            responseText = finalResponse,
-            lastResponseBadge = resolvedBadge,
-            pcState = state.pcState.copy(isStreaming = false),
-            sessionHistory = SessionChatHistory.finishTurn(
-              history = state.sessionHistory,
-              id = turnId,
-              response = finalResponse,
-              wasStopped = stoppedByUser,
-              errorText = errorMessage,
-              badge = resolvedBadge,
-            ),
-            metrics = state.metrics.copy(
-              timeToFirstTokenMs = firstTokenMs,
-              totalGenerationMs = totalMs,
-              promptCharCount = promptLength,
-              responseCharCount = accumulated.length,
-              actualBackend = "PC Agent",
-              wasStoppedByUser = stoppedByUser,
-            ),
+          val nextHistory = SessionChatHistory.finishTurn(
+            history = state.sessionHistory,
+            id = turnId,
+            response = finalResponse,
+            wasStopped = stoppedByUser,
+            errorText = errorMessage,
+            badge = resolvedBadge,
+          )
+          finishedTurn = nextHistory.lastOrNull { it.id == turnId }
+          withCtxUsage(
+            state.copy(
+              responseText = finalResponse,
+              lastResponseBadge = resolvedBadge,
+              pcState = state.pcState.copy(isStreaming = false),
+              sessionHistory = nextHistory,
+              metrics = state.metrics.copy(
+                timeToFirstTokenMs = firstTokenMs,
+                totalGenerationMs = totalMs,
+                promptCharCount = promptLength,
+                responseCharCount = accumulated.length,
+                actualBackend = "PC Agent",
+                wasStoppedByUser = stoppedByUser,
+              ),
+            )
           )
         }
+        persistTurnAsync(chatId, finishedTurn)
       }
     }
   }
@@ -2248,6 +2531,7 @@ class BenchmarkViewModel(
     ttsManager.shutdown()
     VoskSttEngine.unload()
     memoryDb.close()
+    chatHistoryDb.close()
     // Best-effort async close without blocking main thread.
     val engineRef = llmEngine
     kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {

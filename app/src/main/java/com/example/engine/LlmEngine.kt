@@ -19,6 +19,8 @@ interface LlmEngine {
 
   fun cancel()
 
+  fun resetConversation() {}
+
   suspend fun close()
 }
 
