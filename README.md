@@ -1,22 +1,43 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# Sovereign Shell S
 
-# Run and deploy your AI Studio app
+Локальный ИИ-ассистент для Android. Модель работает на телефоне через LiteRT-LM.
 
-This contains everything you need to run your app locally.
+**Статус: разработка.** Релиза пока нет, проверено на одном телефоне.
 
-View your app in AI Studio: https://ai.studio/apps/97975e76-fbc6-4e67-9bf5-2c73b8a2fe2c
+## Что работает
+- Чат на устройстве, режимы «Диалог», «Код», «Рассуждения».
+- Модели `.litertlm`: Gemma 4 E2B и Qwen 3.5 0.8B. Импорт из папки.
+- Голосовой ввод (Vosk, офлайн) и озвучка системным голосом (офлайн или онлайн).
+- Память с поиском и быстрые действия.
+- Шторка диалога, история чатов, показатели: скорость, контекст, ОЗУ, температура АКБ.
+- Связь с ПК через PC Agent: команды из белого списка и ручная синхронизация памяти.
 
-## Run Locally
+## Ограничения
+- Android 7.0 или новее, только arm64-v8a.
+- Qwen 3.5 0.8B работает только на CPU.
+- Офлайн-озвучке нужен установленный голос (проверено с RHVoice).
+- Режим «ПК» выполняет команды до 80 знаков, это не чат.
+- Разрешение конфликтов синхронизации и записи STAGING не проверены.
+- Панель ПК не показывает заметки, пришедшие с телефона.
+- «Запиши это в заметки» сохраняет сами эти слова, а не предыдущий ответ.
 
-**Prerequisites:**  [Android Studio](https://developer.android.com/studio)
+## Роадмап (пока не реализовано)
 
+**До v1.0**
+- Подписанный release APK.
+- Лицензии компонентов и моделей.
 
-1. Open Android Studio
-2. Select **Open** and choose the directory containing this project
-3. Allow Android Studio to fix any incompatibilities as it imports the project.
-4. Create a file named `.env` in the project directory and set `GEMINI_API_KEY` in that file to your Gemini API key (see `.env.example` for an example)
-5. Remove this line from the app's `build.gradle.kts` file: `signingConfig = signingConfigs.getByName("debugConfig")`
-6. Run the app on an emulator or physical device
-7. If you have already published your app in AI Studio, please [request upload key reset](https://support.google.com/googleplay/android-developer/answer/9842756#zippy=%2Crequest-an-upload-key-reset) in Google Play Console.
+**Позже**
+- AGENTS.md: свои правила из выбранной папки.
+- Включение и выключение индексации README.
+- Автоматическое сжатие контекста.
+- «Про-актив»: предупреждения о заряде и температуре, тихие часы, сводка после перерыва.
+- Фото и текстовые файлы в чате.
+- Wake-word, окно поверх приложений, голосовой режим без рук.
+
+## Сборка
+GitHub Actions, workflow `.github/workflows/s-build.yml`.
+Артефакт: `sovereign-shell-s-debug-apk`.
+
+## ПК-часть
+[jarvis-local-shell](https://github.com/tonykiran56-oss/jarvis-local-shell)
