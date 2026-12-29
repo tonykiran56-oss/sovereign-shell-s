@@ -49,14 +49,16 @@ class VoiceInputViewModelTest {
         val sent = vm.completeVoiceSession(sid, "который час?")
         assertTrue(sent)
         assertFalse(vm.uiState.value.sttState.isListening)
-        assertEquals("который час?", vm.uiState.value.promptText)
+        assertEquals("", vm.uiState.value.promptText)
+        assertEquals("который час?", vm.uiState.value.lastSentPrompt)
         assertTrue(vm.uiState.value.lastResponseFromQuickAction)
         assertTrue(vm.uiState.value.responseText.startsWith("Сейчас "))
 
         val firstReply = vm.uiState.value.responseText
         val duplicateSent = vm.completeVoiceSession(sid, "Заметка: не должно сохраниться")
         assertFalse(duplicateSent)
-        assertEquals("который час?", vm.uiState.value.promptText)
+        assertEquals("", vm.uiState.value.promptText)
+        assertEquals("который час?", vm.uiState.value.lastSentPrompt)
         assertEquals(firstReply, vm.uiState.value.responseText)
     }
 

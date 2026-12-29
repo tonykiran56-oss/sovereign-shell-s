@@ -81,6 +81,7 @@ data class BenchmarkUiState(
   val folderState: ModelsFolderState = ModelsFolderState(),
   val engineState: EngineState = EngineState.Unloaded,
   val promptText: String = "",
+  val lastSentPrompt: String = "",
   val responseText: String = "",
   val injectRagContext: Boolean = true,
   val lastRagChunkCount: Int = 0,
@@ -121,10 +122,27 @@ class BenchmarkViewModel(
   private val memoryDb = MemoryDatabaseHelper(application.applicationContext)
   private val llmEngine: LlmEngine = LiteRtEngine(application.applicationContext)
   private val pcClient = LlmNetworkClient()
+  private var pcCommandSender: (
+    pcHost: String,
+    command: String,
+    authToken: String,
+    extraArgs: org.json.JSONObject?,
+  ) -> kotlinx.coroutines.flow.Flow<com.example.network.PcCommandResponse> = pcClient::sendPcCommandStream
   private val tokenStore = SecureTokenStore(application.applicationContext)
   private val ttsManager = StreamingTtsManager(application.applicationContext, viewModelScope)
   private val voiceSession = VoiceSessionController()
   private val sttPrefs = application.applicationContext.getSharedPreferences(STT_PREFS_NAME, Context.MODE_PRIVATE)
+
+  internal fun setPcCommandSenderForTest(
+    sender: (
+      pcHost: String,
+      command: String,
+      authToken: String,
+      extraArgs: org.json.JSONObject?,
+    ) -> kotlinx.coroutines.flow.Flow<com.example.network.PcCommandResponse>,
+  ) {
+    pcCommandSender = sender
+  }
 
   private val deviceInfo = DeviceInfo(
     manufacturer = Build.MANUFACTURER.orEmpty(),
@@ -1623,6 +1641,7 @@ class BenchmarkViewModel(
     if (_uiState.value.isGenerating) return
     _uiState.update { state ->
       state.copy(
+        lastSentPrompt = "",
         responseText = "",
         lastRagChunkCount = 0,
         lastResponseFromQuickAction = false,
@@ -1645,6 +1664,12 @@ class BenchmarkViewModel(
     }
     // Zero-Trust instant whitelist commands bypass both phone LLM and PC Agent.
     if (tryHandleQuickCommand(userPrompt)) {
+      _uiState.update { state ->
+        state.copy(
+          promptText = "",
+          lastSentPrompt = userPrompt,
+        )
+      }
       return
     }
     if (_uiState.value.isGenerating) {
@@ -1658,7 +1683,14 @@ class BenchmarkViewModel(
       _uiState.update { it.copy(transientMessage = "Движок не загружен. Нажмите «Загрузить движок».") }
       return
     }
-    _uiState.update { it.copy(lastResponseFromQuickAction = false, lastResponseBadge = null) }
+    _uiState.update {
+      it.copy(
+        promptText = "",
+        lastSentPrompt = userPrompt,
+        lastResponseFromQuickAction = false,
+        lastResponseBadge = null,
+      )
+    }
 
     val activeMode = _uiState.value.activeMode
     val activeSpec = _uiState.value.modelSpec
@@ -1807,12 +1839,27 @@ class BenchmarkViewModel(
   }
 
   private fun sendPromptToPc(userPrompt: String) {
+    if (userPrompt.length > LlmNetworkClient.MAX_PC_COMMAND_LENGTH) {
+      val reason = LlmNetworkClient.ERROR_PC_COMMAND_TOO_LONG
+      _uiState.update { state ->
+        state.copy(
+          promptText = if (state.promptText.isEmpty()) userPrompt else state.promptText,
+          pcState = state.pcState.copy(errorMessage = reason),
+          lastErrorText = reason,
+          transientMessage = reason,
+        )
+      }
+      return
+    }
+
     val host = _uiState.value.pcState.host
     val validation = PcAddressValidator.validateBaseUrl(host)
     if (validation.isFailure) {
       val reason = validation.exceptionOrNull()?.message ?: "Недопустимый адрес PC Agent."
       _uiState.update { state ->
         state.copy(
+          // Keep / restore prompt text when PC Agent rejects the request before sending.
+          promptText = if (state.promptText.isEmpty()) userPrompt else state.promptText,
           pcState = state.pcState.copy(isReachable = false, errorMessage = reason),
           lastErrorText = reason,
           transientMessage = reason,
@@ -1822,10 +1869,11 @@ class BenchmarkViewModel(
     }
 
     val activeMode = _uiState.value.activeMode
-    val useRag = _uiState.value.injectRagContext
     val authToken = resolveActivePcToken()
     _uiState.update {
       it.copy(
+        promptText = "",
+        lastSentPrompt = userPrompt,
         lastResponseFromQuickAction = false,
         lastResponseBadge = "PC AGENT",
         pcState = it.pcState.copy(errorMessage = null),
@@ -1833,33 +1881,10 @@ class BenchmarkViewModel(
     }
 
     generationJob = viewModelScope.launch {
-      val (fullPrompt, ragCount) = if (useRag) {
-        withContext(Dispatchers.IO) {
-          memoryDb.seedDefaultHelpIfEmpty()
-          val hits = memoryDb.searchRagContext(
-            query = userPrompt,
-            maxUserFacts = 3,
-            maxReadmeChunks = 2,
-          )
-          if (hits.isEmpty()) {
-            userPrompt to 0
-          } else {
-            val assembled = buildString {
-              appendLine("Контекст из локальной памяти (только проверенные записи):")
-              hits.forEach { entry ->
-                appendLine("- [${entry.title}] ${entry.content.trim()}")
-              }
-              appendLine()
-              append(userPrompt)
-            }
-            assembled to hits.size
-          }
-        }
-      } else {
-        userPrompt to 0
-      }
-
-      val promptLength = fullPrompt.length
+      // PC mode rule: `command` strictly contains ONLY the raw user text —
+      // never append memory, RAG context, conversation history, or system prompts.
+      val rawCommand = userPrompt
+      val promptLength = rawCommand.length
       val startMs = SystemClock.elapsedRealtime()
       var firstTokenMs: Long? = null
       val accumulated = StringBuilder()
@@ -1884,7 +1909,7 @@ class BenchmarkViewModel(
         state.copy(
           pcState = state.pcState.copy(isStreaming = true, errorMessage = null),
           responseText = "",
-          lastRagChunkCount = ragCount,
+          lastRagChunkCount = 0,
           lastErrorText = null,
           metrics = BenchmarkMetrics(
             chatModeLabel = activeMode.label,
@@ -1912,11 +1937,11 @@ class BenchmarkViewModel(
         val extraArgs = org.json.JSONObject().apply {
           put("mode", activeMode.name.lowercase())
         }
-        pcClient.sendPcCommandStream(
-          pcHost = host,
-          command = fullPrompt,
-          authToken = authToken,
-          extraArgs = extraArgs,
+        pcCommandSender(
+          host,
+          rawCommand,
+          authToken,
+          extraArgs,
         ).collect { chunk ->
           resolvedBadge = chunk.badge
           val visible = thinkFilter.process(chunk.text)
@@ -1969,6 +1994,8 @@ class BenchmarkViewModel(
         val msg = t.message?.takeIf { it.isNotBlank() } ?: t::class.java.simpleName
         _uiState.update { state ->
           state.copy(
+            // Restore prompt on PC Agent error only if user has not started typing a new one.
+            promptText = if (state.promptText.isEmpty()) userPrompt else state.promptText,
             pcState = state.pcState.copy(errorMessage = msg, isReachable = false),
             lastErrorText = msg,
             transientMessage = msg,

@@ -78,6 +78,9 @@ class LlmNetworkClient {
     extraArgs: JSONObject? = null,
   ): Flow<PcCommandResponse> = flow {
     val baseUrl = PcAddressValidator.validateBaseUrl(pcHost).getOrThrow()
+    if (command.length > MAX_PC_COMMAND_LENGTH) {
+      throw IllegalArgumentException(ERROR_PC_COMMAND_TOO_LONG)
+    }
     val url = "$baseUrl/api/v1/command"
     val cleanToken = authToken.trim()
     val is27bOffload = extraArgs?.optString("route") == "offload_27b" ||
@@ -589,5 +592,8 @@ class LlmNetworkClient {
       }
       return 0
     }
+
+    const val MAX_PC_COMMAND_LENGTH = 80
+    const val ERROR_PC_COMMAND_TOO_LONG = "Команда для ПК: до 80 знаков"
   }
 }

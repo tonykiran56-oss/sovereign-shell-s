@@ -111,6 +111,7 @@ import com.example.ui.BenchmarkUiState
 import com.example.ui.BenchmarkViewModel
 import com.example.ui.components.CognitiveOrb
 import com.example.ui.components.OrbQuickModelDialog
+import com.example.ui.components.formatMarkdownForDisplay
 import com.example.ui.components.normalizeRmsToAudioLevel
 import com.example.ui.components.obsidianBevel
 import com.example.ui.components.resolveCoreState
@@ -390,10 +391,12 @@ fun MainOrbScreen(
                     )
 
                     val hasResponseOrError = uiState.responseText.isNotBlank() ||
+                        uiState.lastSentPrompt.isNotBlank() ||
                         uiState.isGenerating ||
                         !uiState.lastErrorText.isNullOrBlank()
                     if (hasResponseOrError) {
                         MinimalResponseCard(
+                            sentPrompt = uiState.lastSentPrompt,
                             responseText = uiState.responseText,
                             errorText = uiState.lastErrorText,
                             isGenerating = uiState.isGenerating,
@@ -703,18 +706,28 @@ private fun QuietActionNotice(
 
 @Composable
 private fun MinimalResponseCard(
+    sentPrompt: String,
     responseText: String,
     errorText: String?,
     isGenerating: Boolean,
     sourceBadge: String?,
     onClear: () -> Unit,
 ) {
-    val display = responseText.ifBlank { errorText.orEmpty() }
+    val isErrorOnly = responseText.isBlank() && !errorText.isNullOrBlank()
+    val rawDisplay = responseText.ifBlank { errorText.orEmpty() }
+    val formattedResponse = remember(responseText, isErrorOnly) {
+        if (!isErrorOnly && responseText.isNotBlank()) {
+            formatMarkdownForDisplay(responseText)
+        } else {
+            null
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .widthIn(max = 560.dp)
-            .heightIn(max = 172.dp)
+            .heightIn(max = 204.dp)
             .obsidianBevel(cornerRadius = 16.dp)
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -728,13 +741,13 @@ private fun MinimalResponseCard(
                 text = when {
                     isGenerating -> "Ответ…"
                     !sourceBadge.isNullOrBlank() -> sourceBadge
-                    responseText.isBlank() && !errorText.isNullOrBlank() -> "Ошибка"
+                    isErrorOnly -> "Ошибка"
                     else -> "Ответ"
                 },
                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
-                color = if (responseText.isBlank() && !errorText.isNullOrBlank()) CrimsonOffline else TextSecondary,
+                color = if (isErrorOnly) CrimsonOffline else TextSecondary,
             )
-            if (!isGenerating && responseText.isNotEmpty()) {
+            if (!isGenerating && (responseText.isNotEmpty() || sentPrompt.isNotEmpty())) {
                 Box(
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
@@ -754,15 +767,39 @@ private fun MinimalResponseCard(
             }
         }
 
-        SelectionContainer {
+        if (sentPrompt.isNotBlank()) {
             Text(
-                text = display.ifEmpty { "Обработка запроса…" },
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (responseText.isBlank() && !errorText.isNullOrBlank()) CrimsonOffline else TextPrimary,
+                text = "«$sentPrompt»",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                color = BioluminescentCyan.copy(alpha = 0.85f),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
-                    .verticalScroll(rememberScrollState())
-                    .testTag("response_output_text"),
+                    .fillMaxWidth()
+                    .testTag("sent_prompt_label"),
             )
+        }
+
+        SelectionContainer {
+            if (formattedResponse != null) {
+                Text(
+                    text = formattedResponse,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextPrimary,
+                    modifier = Modifier
+                        .verticalScroll(rememberScrollState())
+                        .testTag("response_output_text"),
+                )
+            } else {
+                Text(
+                    text = rawDisplay.ifEmpty { "Обработка запроса…" },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (isErrorOnly) CrimsonOffline else TextPrimary,
+                    modifier = Modifier
+                        .verticalScroll(rememberScrollState())
+                        .testTag("response_output_text"),
+                )
+            }
         }
     }
 }

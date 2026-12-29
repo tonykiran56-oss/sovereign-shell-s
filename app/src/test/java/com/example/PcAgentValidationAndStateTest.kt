@@ -3,16 +3,22 @@ package com.example
 import android.app.Application
 import android.content.pm.PackageManager
 import androidx.test.core.app.ApplicationProvider
+import android.os.Looper
+import com.example.data.MemoryDatabaseHelper
 import com.example.model.ChatTarget
+import com.example.model.MemoryEntry
+import com.example.network.PcCommandResponse
 import com.example.network.LlmNetworkClient
 import com.example.network.PcAddressValidator
 import com.example.ui.BenchmarkViewModel
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.robolectric.Shadows
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
@@ -189,5 +195,133 @@ class PcAgentValidationAndStateTest {
     assertFalse(perms.contains("com.termux.permission.RUN_COMMAND"))
     assertFalse(perms.contains("android.permission.CAMERA"))
     assertFalse(perms.contains("android.permission.MANAGE_EXTERNAL_STORAGE"))
+  }
+
+  @Test
+  fun pcMode_sendsOnlyRawUserTextEvenWhenMemoryIsNonEmpty() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    val dbFile = app.getDatabasePath(MemoryDatabaseHelper.DB_NAME)
+    if (dbFile.exists()) dbFile.delete()
+
+    val db = MemoryDatabaseHelper(app)
+    try {
+      db.upsertEntry(
+        MemoryEntry(
+          id = "mem_secret_ctx",
+          title = "проект альфа",
+          content = "секретный контекст памяти проект альфа для проверки RAG",
+          source = "note",
+          timestamp = System.currentTimeMillis(),
+          updatedAt = System.currentTimeMillis(),
+          status = MemoryEntry.STATUS_VERIFIED,
+        ),
+      )
+    } finally {
+      db.close()
+    }
+
+    val vm = BenchmarkViewModel(app)
+    var capturedCommand: String? = null
+    vm.setPcCommandSenderForTest { _, command, _, _ ->
+      capturedCommand = command
+      flow { emit(PcCommandResponse(text = "ok", badge = "PC AGENT", isStdout = false)) }
+    }
+
+    vm.selectChatTarget(ChatTarget.PC)
+    vm.updatePcHost("http://192.168.1.100:8765")
+    vm.updatePrompt("проект альфа")
+    vm.sendPrompt()
+
+    // Cleared immediately upon accepted send and recorded as lastSentPrompt.
+    assertEquals("", vm.uiState.value.promptText)
+    assertEquals("проект альфа", vm.uiState.value.lastSentPrompt)
+
+    val deadline = System.currentTimeMillis() + 3_000L
+    while (System.currentTimeMillis() < deadline && capturedCommand == null) {
+      Shadows.shadowOf(Looper.getMainLooper()).idle()
+      Thread.sleep(20L)
+    }
+
+    assertEquals("проект альфа", capturedCommand)
+    assertEquals(0, vm.uiState.value.lastRagChunkCount)
+  }
+
+  @Test
+  fun pcMode_rejectsCommandsLongerThan80CharsAndDoesNotSend() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    val vm = BenchmarkViewModel(app)
+    var sendCalled = false
+    vm.setPcCommandSenderForTest { _, _, _, _ ->
+      sendCalled = true
+      flow { emit(PcCommandResponse(text = "ok", badge = "PC AGENT", isStdout = false)) }
+    }
+
+    val tooLong = "а".repeat(81)
+    vm.selectChatTarget(ChatTarget.PC)
+    vm.updatePcHost("http://192.168.1.100:8765")
+    vm.updatePrompt(tooLong)
+    vm.sendPrompt()
+
+    assertFalse(sendCalled)
+    assertEquals(tooLong, vm.uiState.value.promptText)
+    assertEquals(LlmNetworkClient.ERROR_PC_COMMAND_TOO_LONG, vm.uiState.value.lastErrorText)
+    assertEquals(LlmNetworkClient.ERROR_PC_COMMAND_TOO_LONG, vm.uiState.value.transientMessage)
+
+    runBlocking {
+      val directErr = runCatching {
+        LlmNetworkClient().sendPcCommandStream("http://192.168.1.100:8765", tooLong, "").toList()
+      }
+      assertTrue(directErr.isFailure)
+      assertEquals(LlmNetworkClient.ERROR_PC_COMMAND_TOO_LONG, directErr.exceptionOrNull()?.message)
+    }
+  }
+
+  @Test
+  fun pcMode_restoresPromptOnErrorOnlyWhenUserDidNotTypeNewText() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    val vm = BenchmarkViewModel(app)
+    val firstErrorGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+    vm.setPcCommandSenderForTest { _, _, _, _ ->
+      flow {
+        firstErrorGate.await()
+        throw IllegalStateException("нет связи с ПК")
+      }
+    }
+
+    vm.selectChatTarget(ChatTarget.PC)
+    vm.updatePcHost("http://192.168.1.100:8765")
+    vm.updatePrompt("статус сервера")
+    vm.sendPrompt()
+    assertEquals("", vm.uiState.value.promptText)
+    assertEquals("статус сервера", vm.uiState.value.lastSentPrompt)
+
+    firstErrorGate.complete(Unit)
+    val deadline1 = System.currentTimeMillis() + 3_000L
+    while (System.currentTimeMillis() < deadline1 && vm.uiState.value.promptText.isEmpty()) {
+      Shadows.shadowOf(Looper.getMainLooper()).idle()
+      Thread.sleep(20L)
+    }
+    assertEquals("статус сервера", vm.uiState.value.promptText)
+
+    // If user starts typing a new prompt before error arrives, do not overwrite it.
+    vm.updatePrompt("новый вопрос")
+    val blocker = kotlinx.coroutines.CompletableDeferred<Unit>()
+    vm.setPcCommandSenderForTest { _, _, _, _ ->
+      flow {
+        blocker.await()
+        throw IllegalStateException("сеть недоступна")
+      }
+    }
+    vm.sendPrompt()
+    assertEquals("", vm.uiState.value.promptText)
+    vm.updatePrompt("следующий черновик")
+    blocker.complete(Unit)
+
+    val deadline2 = System.currentTimeMillis() + 3_000L
+    while (System.currentTimeMillis() < deadline2 && vm.uiState.value.pcState.isStreaming) {
+      Shadows.shadowOf(Looper.getMainLooper()).idle()
+      Thread.sleep(20L)
+    }
+    assertEquals("следующий черновик", vm.uiState.value.promptText)
   }
 }

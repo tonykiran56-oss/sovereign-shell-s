@@ -506,7 +506,7 @@ class StreamingTtsManager(
 
     fun enqueueSentence(sentence: String) {
         if (!_state.value.isRussianReady) return
-        val clean = sentence.trim()
+        val clean = MarkdownCleaner.stripForTts(sentence)
         if (clean.isEmpty()) return
         ttsQueueChannel?.trySend(clean)
     }
@@ -583,7 +583,7 @@ class StreamingTtsManager(
 
     private suspend fun speakSentenceBlocking(sentence: String) {
         val current = _state.value
-        val clean = sentence.trim().take(MAX_UTTERANCE_CHARS)
+        val clean = MarkdownCleaner.stripForTts(sentence).take(MAX_UTTERANCE_CHARS)
         if (clean.isEmpty() || !current.isRussianReady) return
 
         val onlineNetworkError = checkOnlineNetworkError(current)

@@ -15,6 +15,9 @@ class StreamSentenceBuffer(
 
     private var insideThink = false
     private var insideBracketTag = false
+    private var insideLinkUrl = false
+    private var awaitingLinkParen = false
+    private val bracketBuf = StringBuilder()
 
     private val commonAbbreviations = setOf(
         "т.е", "т.д", "т.п", "т.к", "др", "пр", "см", "стр", "г", "гг",
@@ -44,13 +47,43 @@ class StreamSentenceBuffer(
                 return emitted
             }
 
-            if (insideBracketTag) {
-                val closeIdx = rawAccum.indexOf(']', startIndex = i)
+            if (insideLinkUrl) {
+                val closeIdx = rawAccum.indexOf(')', startIndex = i)
                 if (closeIdx >= 0) {
-                    insideBracketTag = false
+                    insideLinkUrl = false
                     i = closeIdx + 1
                     continue
                 }
+                rawAccum.setLength(0)
+                return emitted
+            }
+
+            if (awaitingLinkParen) {
+                val nextCh = rawAccum[i]
+                awaitingLinkParen = false
+                if (nextCh == '(') {
+                    // Markdown link [label](url): emit label and skip (url).
+                    sentenceBuf.append(bracketBuf)
+                    bracketBuf.setLength(0)
+                    insideLinkUrl = true
+                    i += 1
+                    continue
+                } else {
+                    // Standalone bracket tag like [SYSTEM]: discard bracketBuf.
+                    bracketBuf.setLength(0)
+                }
+            }
+
+            if (insideBracketTag) {
+                val closeIdx = rawAccum.indexOf(']', startIndex = i)
+                if (closeIdx >= 0) {
+                    bracketBuf.append(rawAccum, i, closeIdx)
+                    insideBracketTag = false
+                    awaitingLinkParen = true
+                    i = closeIdx + 1
+                    continue
+                }
+                bracketBuf.append(rawAccum, i, rawAccum.length)
                 rawAccum.setLength(0)
                 return emitted
             }
@@ -76,10 +109,24 @@ class StreamSentenceBuffer(
                 }
             }
 
-            if (ch == '[') {
-                insideBracketTag = true
+            if (ch == '!' && i + 1 < rawAccum.length && rawAccum[i + 1] == '[') {
+                // Skip '!' in Markdown image ![alt](url); the '[' handler processes the label/url.
                 i += 1
                 continue
+            }
+
+            if (ch == '[') {
+                insideBracketTag = true
+                bracketBuf.setLength(0)
+                i += 1
+                continue
+            }
+
+            // Hold trailing '!' briefly in case the next chunk starts a Markdown image "![alt](url)".
+            if (ch == '!' && i == rawAccum.length - 1) {
+                rawAccum.setLength(0)
+                rawAccum.append(ch)
+                return emitted
             }
 
             sentenceBuf.append(ch)
@@ -118,16 +165,20 @@ class StreamSentenceBuffer(
     }
 
     fun flush(): String? {
-        if (rawAccum.isNotEmpty() && !insideThink && !insideBracketTag) {
+        if (rawAccum.isNotEmpty() && !insideThink && !insideBracketTag && !insideLinkUrl) {
             val tail = rawAccum.toString()
             rawAccum.setLength(0)
-            if (tail == "." || !SPECIAL_TOKENS.any { tail.equals(it, ignoreCase = true) }) {
+            if (tail == "." || tail == "!" || !SPECIAL_TOKENS.any { tail.equals(it, ignoreCase = true) }) {
                 sentenceBuf.append(tail)
             }
         } else {
             rawAccum.setLength(0)
         }
-        val cleaned = normalizeWhitespace(sentenceBuf.toString())
+        insideBracketTag = false
+        insideLinkUrl = false
+        awaitingLinkParen = false
+        bracketBuf.setLength(0)
+        val cleaned = MarkdownCleaner.stripForTts(normalizeWhitespace(sentenceBuf.toString()))
         sentenceBuf.setLength(0)
         return cleaned.takeIf { it.isNotBlank() }
     }
@@ -135,12 +186,15 @@ class StreamSentenceBuffer(
     fun reset() {
         rawAccum.setLength(0)
         sentenceBuf.setLength(0)
+        bracketBuf.setLength(0)
         insideThink = false
         insideBracketTag = false
+        insideLinkUrl = false
+        awaitingLinkParen = false
     }
 
     private fun emitIfReady(out: MutableList<String>, force: Boolean) {
-        val cleaned = normalizeWhitespace(sentenceBuf.toString())
+        val cleaned = MarkdownCleaner.stripForTts(normalizeWhitespace(sentenceBuf.toString()))
         if (cleaned.isEmpty()) {
             sentenceBuf.setLength(0)
             return
