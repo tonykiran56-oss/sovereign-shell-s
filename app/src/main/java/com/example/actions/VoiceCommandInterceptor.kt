@@ -10,6 +10,7 @@ sealed class InterceptedVoiceCommand {
     data object TellTime : InterceptedVoiceCommand()
     data class SetFlashlight(val enable: Boolean?) : InterceptedVoiceCommand() // null = toggle
     data class SaveNote(val text: String) : InterceptedVoiceCommand()
+    data object SaveLastAssistantReply : InterceptedVoiceCommand()
     data class SetTimer(val minutes: Int?) : InterceptedVoiceCommand()
     data class SetAlarm(val hour: Int, val minute: Int) : InterceptedVoiceCommand()
     data class AdjustVolume(val action: VolumeAction) : InterceptedVoiceCommand()
@@ -22,13 +23,20 @@ enum class VolumeAction {
 object VoiceCommandInterceptor {
 
     private val STOP_WORDS = setOf("стоп", "остановись", "хватит", "stop", "отмена")
+    private val SAVE_LAST_REPLY_PHRASES = setOf(
+        "запиши это",
+        "запиши это в заметки",
+        "сохрани это",
+    )
 
     private val TIMER_MIN_REGEX =
         Regex("(?:таймер|поставь таймер|засеки)\\s*(?:на\\s*)?(\\d{1,3})\\s*(?:мин|минут|минуту|минуты|м)?")
     private val ALARM_REGEX =
         Regex("(?:будильник|поставь будильник)\\s*(?:на\\s*)?(\\d{1,2})(?:[:.](\\d{2}))?")
     private val NOTE_PREFIX_REGEX =
-        Regex("^(?:заметка|запиши|сохрани заметку|запомни заметку)\\s*[:,-]?\\s+(.+)$", RegexOption.IGNORE_CASE)
+        Regex("^(?:заметка|запиши|сохрани заметку|запомни заметку)\\s*[:,-]?\\s+(.+)$")
+    private val NOTE_LEADING_THAT_REGEX =
+        Regex("^что(?:\\s*[:,-]?\\s+|$)")
 
     private val QUESTION_PREFIXES = listOf(
         "как ", "где ", "зачем ", "почему ", "что такое", "что умеет", "что может",
@@ -56,12 +64,32 @@ object VoiceCommandInterceptor {
             return InterceptedVoiceCommand.TellTime
         }
 
+        // Save previous assistant reply from the active chat -> memory.db
+        if (lower in SAVE_LAST_REPLY_PHRASES) {
+            return InterceptedVoiceCommand.SaveLastAssistantReply
+        }
+
         // Quick Note -> memory.db (source = "note")
-        NOTE_PREFIX_REGEX.find(trimmed)?.let { match ->
-            val noteBody = match.groupValues[1].trim()
+        NOTE_PREFIX_REGEX.find(rawLower)?.let { match ->
+            val bodyRange = match.groups[1]!!.range
+            val rawBody = if (rawLower.length == trimmed.length) {
+                trimmed.substring(bodyRange.first, bodyRange.last + 1).trim()
+            } else {
+                match.groupValues[1].trim()
+            }
+            val rawBodyLower = rawBody.lowercase()
+            val thatMatch = NOTE_LEADING_THAT_REGEX.find(rawBodyLower)
+            val noteBody = if (thatMatch != null && rawBodyLower.length == rawBody.length) {
+                rawBody.substring(thatMatch.range.last + 1).trim()
+            } else if (thatMatch != null) {
+                rawBodyLower.substring(thatMatch.range.last + 1).trim()
+            } else {
+                rawBody
+            }
             if (noteBody.isNotEmpty()) {
                 return InterceptedVoiceCommand.SaveNote(noteBody)
             }
+            return null
         }
 
         // Let informational questions (e.g. "как включить фонарик?", "как настроить таймер?")

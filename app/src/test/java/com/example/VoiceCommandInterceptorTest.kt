@@ -83,6 +83,36 @@ class VoiceCommandInterceptorTest {
     }
 
     @Test
+    fun parsesSaveLastReplyPhrasesAndStripsLeadingChto() {
+        assertEquals(
+            InterceptedVoiceCommand.SaveLastAssistantReply,
+            VoiceCommandInterceptor.parse("запиши это")
+        )
+        assertEquals(
+            InterceptedVoiceCommand.SaveLastAssistantReply,
+            VoiceCommandInterceptor.parse("Запиши это в заметки!")
+        )
+        assertEquals(
+            InterceptedVoiceCommand.SaveLastAssistantReply,
+            VoiceCommandInterceptor.parse("Сохрани это.")
+        )
+
+        assertEquals(
+            InterceptedVoiceCommand.SaveNote("купить молоко"),
+            VoiceCommandInterceptor.parse("Запиши что купить молоко")
+        )
+        assertEquals(
+            InterceptedVoiceCommand.SaveNote("встреча в пятницу"),
+            VoiceCommandInterceptor.parse("Запиши, что встреча в пятницу")
+        )
+        assertEquals(
+            InterceptedVoiceCommand.SaveNote("что-нибудь полезное"),
+            VoiceCommandInterceptor.parse("запиши что-нибудь полезное")
+        )
+        assertNull(VoiceCommandInterceptor.parse("запиши что"))
+    }
+
+    @Test
     fun formatCurrentTimeReportContainsFormattedClockAndYear() {
         val cal = Calendar.getInstance().apply {
             set(2026, Calendar.DECEMBER, 27, 14, 5, 0)

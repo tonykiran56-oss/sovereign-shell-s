@@ -1810,6 +1810,23 @@ class BenchmarkViewModel(
       is InterceptedVoiceCommand.SaveNote -> {
         saveQuickNoteToMemory(command.text)
       }
+      InterceptedVoiceCommand.SaveLastAssistantReply -> {
+        val previousReply = _uiState.value.sessionHistory
+          .lastOrNull { turn ->
+            !turn.isStreaming &&
+              turn.errorText.isNullOrBlank() &&
+              turn.badge != "БЫСТРОЕ ДЕЙСТВИЕ" &&
+              turn.response.isNotBlank()
+          }
+          ?.response
+          ?.trim()
+          .orEmpty()
+        if (previousReply.isEmpty()) {
+          showQuickActionReply("Нечего записать", speak = true)
+        } else {
+          saveQuickNoteToMemory(previousReply)
+        }
+      }
       is InterceptedVoiceCommand.SetFlashlight -> {
         val targetOn = command.enable ?: !_uiState.value.isFlashlightOn
         QuickActionsHelper.toggleFlashlight(app, targetOn)
