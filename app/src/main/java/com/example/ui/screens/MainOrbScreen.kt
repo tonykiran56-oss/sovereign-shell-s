@@ -23,6 +23,8 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -90,10 +92,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -101,8 +110,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.abs
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -435,26 +446,125 @@ fun MainOrbScreen(
     ) {
         val maxHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
         val dragRangePx = (maxHeightPx * 0.72f).coerceAtLeast(180f)
+        val openThresholdPx = with(density) { 60.dp.toPx() }
+        val flingThresholdPxPerSec = with(density) { 650.dp.toPx() }
 
-        val openSwipeModifier = Modifier.pointerInput(dragRangePx) {
-            detectVerticalDragGestures(
-                onVerticalDrag = { change, dragAmount ->
-                    if (dragAmount < 0f || sheetProgress.value > 0f) {
-                        change.consume()
-                        val next = (sheetProgress.value - dragAmount / dragRangePx).coerceIn(0f, 1f)
+        // NestedScrollConnection handles upward swipe inside scrollable MinimalResponseCard:
+        // card text scrolls first; only after reaching the bottom does remaining upward drag open the sheet.
+        val openNestedScrollConnection = remember(dragRangePx, openThresholdPx, flingThresholdPxPerSec) {
+            object : NestedScrollConnection {
+                private var nestedDraggedUpPx = 0f
+
+                override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                    if (source != NestedScrollSource.UserInput) return Offset.Zero
+                    if (sheetProgress.value > 0f && sheetProgress.value < 1f && available.y > 0f) {
+                        val next = (sheetProgress.value - available.y / dragRangePx).coerceIn(0f, 1f)
+                        nestedDraggedUpPx = (nestedDraggedUpPx - available.y).coerceAtLeast(0f)
                         scope.launch { sheetProgress.snapTo(next) }
+                        return Offset(0f, available.y)
                     }
-                },
-                onDragEnd = {
-                    if (sheetProgress.value >= 0.16f) openSheet() else closeSheet()
-                },
-                onDragCancel = {
-                    if (sheetProgress.value >= 0.16f) openSheet() else closeSheet()
-                },
-            )
+                    return Offset.Zero
+                }
+
+                override fun onPostScroll(
+                    consumed: Offset,
+                    available: Offset,
+                    source: NestedScrollSource,
+                ): Offset {
+                    if (source != NestedScrollSource.UserInput) return Offset.Zero
+                    if (abs(available.x) > abs(available.y)) return Offset.Zero
+                    if (available.y < 0f && sheetProgress.value < 1f) {
+                        nestedDraggedUpPx += -available.y
+                        val next = (sheetProgress.value - available.y / dragRangePx).coerceIn(0f, 1f)
+                        scope.launch { sheetProgress.snapTo(next) }
+                        return Offset(0f, available.y)
+                    }
+                    return Offset.Zero
+                }
+
+                override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                    val shouldHandle = nestedDraggedUpPx > 0f || (sheetProgress.value > 0f && sheetProgress.value < 1f)
+                    if (!shouldHandle) return Velocity.Zero
+                    val shouldOpen = nestedDraggedUpPx > openThresholdPx ||
+                        available.y < -flingThresholdPxPerSec ||
+                        sheetProgress.value >= 0.25f
+                    nestedDraggedUpPx = 0f
+                    if (shouldOpen) openSheet() else closeSheet()
+                    return available
+                }
+            }
         }
 
-        val closeSwipeModifier = Modifier.pointerInput(dragRangePx) {
+        // Permanent pointerInput modifier (never detached mid-gesture when sheetProgress crosses 0.005f).
+        // Captures vertical swipe-up across background, top area, orb, and non-scrolling card area.
+        // Ignores horizontal gestures and yields cleanly to scrollable children so text scrolls first.
+        val openSwipeModifier = Modifier.pointerInput(dragRangePx, openThresholdPx, flingThresholdPxPerSec) {
+            val touchSlop = viewConfiguration.touchSlop
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val velocityTracker = VelocityTracker()
+                velocityTracker.addPosition(down.uptimeMillis, down.position)
+
+                var totalDx = 0f
+                var totalDy = 0f
+                var draggedUpPx = 0f
+                var orientationLocked = false
+                var isVerticalUpDrag = false
+                var pointerActive = true
+
+                while (pointerActive) {
+                    val event = awaitPointerEvent(pass = PointerEventPass.Main)
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if (!change.pressed) {
+                        velocityTracker.addPosition(change.uptimeMillis, change.position)
+                        pointerActive = false
+                        break
+                    }
+                    // If a scrollable child (e.g. MinimalResponseCard text) is consuming the drag,
+                    // let NestedScrollConnection handle post-scroll opening once text reaches the bottom.
+                    if (change.isConsumed && !isVerticalUpDrag) {
+                        return@awaitEachGesture
+                    }
+
+                    val delta = change.positionChange()
+                    totalDx += delta.x
+                    totalDy += delta.y
+                    velocityTracker.addPosition(change.uptimeMillis, change.position)
+
+                    if (!orientationLocked) {
+                        if (abs(totalDx) > touchSlop || abs(totalDy) > touchSlop) {
+                            orientationLocked = true
+                            // Strictly ignore horizontal gestures and downward drags when closed.
+                            isVerticalUpDrag = abs(totalDy) > abs(totalDx) && totalDy < 0f && sheetProgress.value < 1f
+                            if (!isVerticalUpDrag) {
+                                return@awaitEachGesture
+                            }
+                            change.consume()
+                            draggedUpPx = -totalDy
+                            val next = (sheetProgress.value + draggedUpPx / dragRangePx).coerceIn(0f, 1f)
+                            scope.launch { sheetProgress.snapTo(next) }
+                        }
+                    } else if (isVerticalUpDrag) {
+                        if (delta.y != 0f) {
+                            change.consume()
+                            draggedUpPx = (draggedUpPx - delta.y).coerceAtLeast(0f)
+                            val next = (sheetProgress.value - delta.y / dragRangePx).coerceIn(0f, 1f)
+                            scope.launch { sheetProgress.snapTo(next) }
+                        }
+                    }
+                }
+
+                if (isVerticalUpDrag) {
+                    val velY = velocityTracker.calculateVelocity().y
+                    val shouldOpen = draggedUpPx > openThresholdPx ||
+                        velY < -flingThresholdPxPerSec ||
+                        sheetProgress.value >= 0.25f
+                    if (shouldOpen) openSheet() else closeSheet()
+                }
+            }
+        }
+
+        val closeSwipeModifier = Modifier.pointerInput(dragRangePx, openThresholdPx, flingThresholdPxPerSec) {
             detectVerticalDragGestures(
                 onVerticalDrag = { change, dragAmount ->
                     if (dragAmount > 0f || sheetProgress.value < 1f) {
@@ -472,119 +582,128 @@ fun MainOrbScreen(
             )
         }
 
-        // Base main screen (swipe up to open dialog sheet)
+        // Base main screen: swipe-up region explicitly covers top bar, background, orb, and response card,
+        // and EXCLUDES the bottom capsule bar.
         Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .then(if (!isSheetVisible) openSwipeModifier else Modifier),
+            modifier = Modifier.fillMaxSize(),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            // Top Bar: Centered `model • LiteRT` pill + Right Settings icon
-            OrbTopBar(
-                uiState = uiState,
-                onStatusPillClick = { showModelDialog = true },
-                onSettingsClick = onOpenSettings,
-            )
-
-            // Rule 4 & Rule 6: OFF-GRID green ONLY when Phone + Offline TTS; Online Voice & PC badges visible
-            MainStatusBadgesRow(
-                isOffGridStrict = isOffGridStrict,
-                isOnlineVoice = uiState.ttsState.isOnlineVoiceMode,
-                isPcTarget = uiState.chatTarget == ChatTarget.PC,
-            )
-
-            // Center zone: Lifecycle-aware 220.dp Canvas orb + subtle active response card
-            Box(
+            Column(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth(),
-                contentAlignment = Alignment.Center,
+                    .fillMaxWidth()
+                    .nestedScroll(openNestedScrollConnection)
+                    .then(openSwipeModifier)
+                    .testTag("main_orb_swipe_area"),
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(18.dp),
-                ) {
-                    // Rule R2.7: Do NOT draw or animate the orb when sheet is opened > 70%.
-                    if (sheetProgress.value <= 0.70f) {
-                        CognitiveOrb(
-                            state = coreState,
-                            audioLevel = audioLevel,
-                            modifier = Modifier.graphicsLayer {
-                                alpha = (1f - (sheetProgress.value / 0.70f)).coerceIn(0f, 1f)
-                            },
-                        )
-                    }
+                // Top Bar: Centered `model • LiteRT` pill + Right Settings icon
+                OrbTopBar(
+                    uiState = uiState,
+                    onStatusPillClick = { showModelDialog = true },
+                    onSettingsClick = onOpenSettings,
+                )
 
-                    val hasResponseOrError = uiState.responseText.isNotBlank() ||
-                        uiState.lastSentPrompt.isNotBlank() ||
-                        uiState.isGenerating ||
-                        !uiState.lastErrorText.isNullOrBlank()
-                    if (hasResponseOrError) {
-                        MinimalResponseCard(
-                            sentPrompt = uiState.lastSentPrompt,
-                            responseText = uiState.responseText,
-                            errorText = uiState.lastErrorText,
-                            isGenerating = uiState.isGenerating,
-                            sourceBadge = when {
-                                uiState.lastResponseFromQuickAction -> stringResource(R.string.output_quick_action_badge)
-                                !uiState.lastResponseBadge.isNullOrBlank() -> uiState.lastResponseBadge
-                                else -> null
-                            },
-                            onOpenSheet = openSheet,
-                            onClear = viewModel::clearOutput,
-                        )
-                    }
-                }
-            }
+                // Rule 4 & Rule 6: OFF-GRID green ONLY when Phone + Offline TTS; Online Voice & PC badges visible
+                MainStatusBadgesRow(
+                    isOffGridStrict = isOffGridStrict,
+                    isOnlineVoice = uiState.ttsState.isOnlineVoiceMode,
+                    isPcTarget = uiState.chatTarget == ChatTarget.PC,
+                )
 
-            // Subtle swipe-up affordance pill to open dialog sheet
-            Box(
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .clip(RoundedCornerShape(12.dp))
-                    .clickable(onClick = openSheet)
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
-                    .testTag("open_dialog_sheet_handle"),
-                contentAlignment = Alignment.Center,
-            ) {
+                // Center zone: Lifecycle-aware 220.dp Canvas orb + subtle active response card
                 Box(
                     modifier = Modifier
-                        .size(width = 36.dp, height = 3.dp)
-                        .clip(RoundedCornerShape(2.dp))
-                        .background(Color.White.copy(alpha = 0.18f)),
-                )
-            }
-
-            // Quiet actionable notice right above the bottom capsule (Rule 5 GPU fallback & TTS missing voice)
-            val gpuError = (uiState.engineState as? EngineState.Error)?.takeIf { it.offerCpuSwitch }
-            val ttsMissingOffline = uiState.ttsState.enabled && uiState.ttsState.hasVoiceIssue
-            AnimatedVisibility(visible = gpuError != null || ttsMissingOffline) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    if (gpuError != null) {
-                        QuietActionNotice(
-                            dotColor = AmberWarmup,
-                            text = "Ошибка GPU",
-                            actionLabel = "На CPU",
-                            testTag = "notice_gpu_switch_cpu",
-                            onAction = viewModel::switchToCpuAndLoad,
-                        )
-                    } else if (ttsMissingOffline) {
-                        QuietActionNotice(
-                            dotColor = AmberWarmup,
-                            text = "Офлайн-голос не найден",
-                            actionLabel = "Настроить",
-                            testTag = "notice_tts_settings",
-                            onAction = viewModel::openTtsSettings,
-                        )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(18.dp),
+                    ) {
+                        // Rule R2.7: Do NOT draw or animate the orb when sheet is opened > 70%.
+                        if (sheetProgress.value <= 0.70f) {
+                            CognitiveOrb(
+                                state = coreState,
+                                audioLevel = audioLevel,
+                                modifier = Modifier.graphicsLayer {
+                                    alpha = (1f - (sheetProgress.value / 0.70f)).coerceIn(0f, 1f)
+                                },
+                            )
+                        }
+
+                        val hasResponseOrError = uiState.responseText.isNotBlank() ||
+                            uiState.lastSentPrompt.isNotBlank() ||
+                            uiState.isGenerating ||
+                            !uiState.lastErrorText.isNullOrBlank()
+                        if (hasResponseOrError) {
+                            MinimalResponseCard(
+                                sentPrompt = uiState.lastSentPrompt,
+                                responseText = uiState.responseText,
+                                errorText = uiState.lastErrorText,
+                                isGenerating = uiState.isGenerating,
+                                sourceBadge = when {
+                                    uiState.lastResponseFromQuickAction -> stringResource(R.string.output_quick_action_badge)
+                                    !uiState.lastResponseBadge.isNullOrBlank() -> uiState.lastResponseBadge
+                                    else -> null
+                                },
+                                onOpenSheet = openSheet,
+                                onClear = viewModel::clearOutput,
+                            )
+                        }
+                    }
+                }
+
+                // Subtle swipe-up affordance pill to open dialog sheet
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(onClick = openSheet)
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .testTag("open_dialog_sheet_handle"),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(width = 36.dp, height = 3.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(Color.White.copy(alpha = 0.18f)),
+                    )
+                }
+
+                // Quiet actionable notice right above the bottom capsule (Rule 5 GPU fallback & TTS missing voice)
+                val gpuError = (uiState.engineState as? EngineState.Error)?.takeIf { it.offerCpuSwitch }
+                val ttsMissingOffline = uiState.ttsState.enabled && uiState.ttsState.hasVoiceIssue
+                AnimatedVisibility(visible = gpuError != null || ttsMissingOffline) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        if (gpuError != null) {
+                            QuietActionNotice(
+                                dotColor = AmberWarmup,
+                                text = "Ошибка GPU",
+                                actionLabel = "На CPU",
+                                testTag = "notice_gpu_switch_cpu",
+                                onAction = viewModel::switchToCpuAndLoad,
+                            )
+                        } else if (ttsMissingOffline) {
+                            QuietActionNotice(
+                                dotColor = AmberWarmup,
+                                text = "Офлайн-голос не найден",
+                                actionLabel = "Настроить",
+                                testTag = "notice_tts_settings",
+                                onAction = viewModel::openTtsSettings,
+                            )
+                        }
                     }
                 }
             }
