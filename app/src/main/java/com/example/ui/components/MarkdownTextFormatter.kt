@@ -10,6 +10,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import com.example.ui.theme.BioluminescentCyan
 import com.example.ui.theme.JetBrainsMonoFamily
+import com.example.ui.theme.ObsidianCodeBg
 
 private val HEADING_LINE_REGEX = Regex("^\\s*#{1,6}\\s+(.*)$")
 private val UNORDERED_LIST_LINE_REGEX = Regex("^(\\s*)[-*+]\\s+(.*)$")
@@ -18,7 +19,7 @@ private val CODE_FENCE_LINE_REGEX = Regex("^\\s*```.*$")
 private val HORIZONTAL_RULE_LINE_REGEX = Regex("^\\s*[-–—]{3,}\\s*$")
 
 /**
- * Formats Markdown responses cleanly for Compose Text display in MinimalResponseCard:
+ * Formats Markdown responses cleanly for Compose Text display in MinimalResponseCard and dialog sheet:
  * - Renders **bold** and __bold__ without raw asterisks/underscores.
  * - Renders headings without '#'.
  * - Renders unordered list items with '• ' bullets without '*'/'-'.
@@ -29,7 +30,7 @@ private val HORIZONTAL_RULE_LINE_REGEX = Regex("^\\s*[-–—]{3,}\\s*$")
 fun formatMarkdownForDisplay(
     raw: String,
     linkColor: Color = BioluminescentCyan,
-    codeBgColor: Color = Color(0x332CE6FF),
+    codeBgColor: Color = ObsidianCodeBg,
     monoFont: FontFamily = JetBrainsMonoFamily,
 ): AnnotatedString = buildAnnotatedString {
     if (raw.isEmpty()) return@buildAnnotatedString

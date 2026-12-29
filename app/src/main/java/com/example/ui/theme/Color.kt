@@ -6,6 +6,7 @@ import androidx.compose.ui.graphics.Color
 val OledBlack = Color(0xFF000000)
 val ObsidianSurface = Color(0xFF0E131B)
 val ObsidianSurface90 = Color(0xE60E131B)      // #0E131B @ 90%
+val ObsidianCodeBg = Color(0xFF0B1520)         // subtle dark code pill / block background
 val ObsidianGradientTop = Color(0xE6131924)    // subtle vertical bevel sheen @ 90%
 val ObsidianGradientBottom = Color(0xE60B0F17) // #0B0F17 @ 90%
 val TitaniumBevelTop = Color(0x2EFFFFFF)       // 1dp top bevel highlight

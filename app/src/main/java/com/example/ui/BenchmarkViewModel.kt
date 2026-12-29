@@ -34,7 +34,9 @@ import com.example.engine.ThinkTagFilter
 import com.example.model.BackendPolicy
 import com.example.model.BenchmarkMetrics
 import com.example.model.BenchmarkReportFormatter
+import com.example.model.ChatMessageSource
 import com.example.model.ChatMode
+import com.example.model.ChatSessionTurn
 import com.example.model.ChatTarget
 import com.example.model.ComputeBackend
 import com.example.model.DeviceInfo
@@ -48,6 +50,7 @@ import com.example.model.ModelTransferState
 import com.example.model.ModelsFolderState
 import com.example.model.ModelVerificationStatus
 import com.example.model.PcAgentUiState
+import com.example.model.SessionChatHistory
 import com.example.model.SttEngine
 import com.example.nativebridge.VoskSttEngine
 import com.example.network.LlmNetworkClient
@@ -55,6 +58,7 @@ import com.example.network.PcAddressValidator
 import com.example.security.SecureTokenStore
 import com.example.storage.VoskModelManager
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -83,6 +87,7 @@ data class BenchmarkUiState(
   val promptText: String = "",
   val lastSentPrompt: String = "",
   val responseText: String = "",
+  val sessionHistory: List<ChatSessionTurn> = emptyList(),
   val injectRagContext: Boolean = true,
   val lastRagChunkCount: Int = 0,
   val ttsState: TtsUiState = TtsUiState(),
@@ -120,7 +125,7 @@ class BenchmarkViewModel(
   }
   private val modePrefs = application.applicationContext.getSharedPreferences(MODE_PREFS_NAME, Context.MODE_PRIVATE)
   private val memoryDb = MemoryDatabaseHelper(application.applicationContext)
-  private val llmEngine: LlmEngine = LiteRtEngine(application.applicationContext)
+  private var llmEngine: LlmEngine = LiteRtEngine(application.applicationContext)
   private val pcClient = LlmNetworkClient()
   private var pcCommandSender: (
     pcHost: String,
@@ -131,7 +136,13 @@ class BenchmarkViewModel(
   private val tokenStore = SecureTokenStore(application.applicationContext)
   private val ttsManager = StreamingTtsManager(application.applicationContext, viewModelScope)
   private val voiceSession = VoiceSessionController()
+  private val historySeq = AtomicLong(0L)
+  private var pendingQuickTurnId: Long? = null
   private val sttPrefs = application.applicationContext.getSharedPreferences(STT_PREFS_NAME, Context.MODE_PRIVATE)
+
+  internal fun setLlmEngineForTest(engine: LlmEngine) {
+    llmEngine = engine
+  }
 
   internal fun setPcCommandSenderForTest(
     sender: (
@@ -1617,11 +1628,25 @@ class BenchmarkViewModel(
   }
 
   private fun showQuickActionReply(reply: String, speak: Boolean) {
+    val quickTurnId = pendingQuickTurnId
+    pendingQuickTurnId = null
     _uiState.update { state ->
+      val nextHistory = if (quickTurnId != null) {
+        SessionChatHistory.finishTurn(
+          history = state.sessionHistory,
+          id = quickTurnId,
+          response = reply,
+          wasStopped = false,
+          badge = "БЫСТРОЕ ДЕЙСТВИЕ",
+        )
+      } else {
+        state.sessionHistory
+      }
       state.copy(
         responseText = reply,
         lastResponseFromQuickAction = true,
         transientMessage = reply,
+        sessionHistory = nextHistory,
       )
     }
     if (speak) {
@@ -1663,6 +1688,24 @@ class BenchmarkViewModel(
       return
     }
     // Zero-Trust instant whitelist commands bypass both phone LLM and PC Agent.
+    val parsedQuick = VoiceCommandInterceptor.parse(userPrompt)
+    if (parsedQuick != null && parsedQuick !is InterceptedVoiceCommand.Stop) {
+      val qId = historySeq.incrementAndGet()
+      pendingQuickTurnId = qId
+      _uiState.update { state ->
+        state.copy(
+          sessionHistory = SessionChatHistory.appendTurn(
+            history = state.sessionHistory,
+            id = qId,
+            prompt = userPrompt,
+            source = ChatMessageSource.PHONE,
+            badge = "БЫСТРОЕ ДЕЙСТВИЕ",
+            isStreaming = true,
+            timestampMs = System.currentTimeMillis(),
+          ),
+        )
+      }
+    }
     if (tryHandleQuickCommand(userPrompt)) {
       _uiState.update { state ->
         state.copy(
@@ -1672,6 +1715,7 @@ class BenchmarkViewModel(
       }
       return
     }
+    pendingQuickTurnId = null
     if (_uiState.value.isGenerating) {
       return
     }
@@ -1683,15 +1727,6 @@ class BenchmarkViewModel(
       _uiState.update { it.copy(transientMessage = "Движок не загружен. Нажмите «Загрузить движок».") }
       return
     }
-    _uiState.update {
-      it.copy(
-        promptText = "",
-        lastSentPrompt = userPrompt,
-        lastResponseFromQuickAction = false,
-        lastResponseBadge = null,
-      )
-    }
-
     val activeMode = _uiState.value.activeMode
     val activeSpec = _uiState.value.modelSpec
     val generationConfig = activeMode.generationConfig
@@ -1699,6 +1734,26 @@ class BenchmarkViewModel(
     val loadDuration = (_uiState.value.engineState as? EngineState.Ready)?.loadDurationMs
       ?: _uiState.value.metrics.engineLoadMs
     val useRag = _uiState.value.injectRagContext
+    val turnId = historySeq.incrementAndGet()
+    val turnNowMs = System.currentTimeMillis()
+
+    _uiState.update {
+      it.copy(
+        promptText = "",
+        lastSentPrompt = userPrompt,
+        lastResponseFromQuickAction = false,
+        lastResponseBadge = null,
+        sessionHistory = SessionChatHistory.appendTurn(
+          history = it.sessionHistory,
+          id = turnId,
+          prompt = userPrompt,
+          source = ChatMessageSource.PHONE,
+          badge = activeMode.label,
+          isStreaming = true,
+          timestampMs = turnNowMs,
+        ),
+      )
+    }
 
     generationJob = viewModelScope.launch {
       val (fullPrompt, ragCount) = if (useRag) {
@@ -1733,6 +1788,7 @@ class BenchmarkViewModel(
       val accumulated = StringBuilder()
       var stoppedByUser = false
       var failedWithError = false
+      var errorMessage: String? = null
 
       val sentenceBuffer = StreamSentenceBuffer()
       val ttsSnapshot = ttsManager.state.value
@@ -1784,9 +1840,15 @@ class BenchmarkViewModel(
               ttsManager.enqueueSentence(sentence)
             }
           }
+          val partial = accumulated.toString()
           _uiState.update { state ->
             state.copy(
-              responseText = accumulated.toString(),
+              responseText = partial,
+              sessionHistory = SessionChatHistory.updateStreamingResponse(
+                history = state.sessionHistory,
+                id = turnId,
+                response = partial,
+              ),
               metrics = state.metrics.copy(
                 timeToFirstTokenMs = firstTokenMs,
                 totalGenerationMs = now - startMs,
@@ -1807,10 +1869,11 @@ class BenchmarkViewModel(
         failedWithError = true
         if (ttsActive) ttsManager.cancelQueue()
         val msg = t.message?.takeIf { it.isNotBlank() } ?: t::class.java.simpleName
+        errorMessage = "Ошибка генерации: $msg"
         _uiState.update { state ->
           state.copy(
-            lastErrorText = "Ошибка генерации: $msg",
-            transientMessage = "Ошибка генерации: $msg",
+            lastErrorText = errorMessage,
+            transientMessage = errorMessage,
           )
         }
       } finally {
@@ -1821,9 +1884,17 @@ class BenchmarkViewModel(
         } else {
           EngineState.Unloaded
         }
+        val finalResponse = accumulated.toString()
         _uiState.update { state ->
           state.copy(
             engineState = nextEngineState,
+            sessionHistory = SessionChatHistory.finishTurn(
+              history = state.sessionHistory,
+              id = turnId,
+              response = finalResponse,
+              wasStopped = stoppedByUser,
+              errorText = errorMessage,
+            ),
             metrics = state.metrics.copy(
               timeToFirstTokenMs = firstTokenMs,
               totalGenerationMs = totalMs,
@@ -1870,6 +1941,8 @@ class BenchmarkViewModel(
 
     val activeMode = _uiState.value.activeMode
     val authToken = resolveActivePcToken()
+    val turnId = historySeq.incrementAndGet()
+    val turnNowMs = System.currentTimeMillis()
     _uiState.update {
       it.copy(
         promptText = "",
@@ -1877,6 +1950,15 @@ class BenchmarkViewModel(
         lastResponseFromQuickAction = false,
         lastResponseBadge = "PC AGENT",
         pcState = it.pcState.copy(errorMessage = null),
+        sessionHistory = SessionChatHistory.appendTurn(
+          history = it.sessionHistory,
+          id = turnId,
+          prompt = userPrompt,
+          source = ChatMessageSource.PC,
+          badge = "PC AGENT",
+          isStreaming = true,
+          timestampMs = turnNowMs,
+        ),
       )
     }
 
@@ -1892,6 +1974,7 @@ class BenchmarkViewModel(
       val sentenceBuffer = StreamSentenceBuffer()
       var stoppedByUser = false
       var failedWithError = false
+      var errorMessage: String? = null
       var resolvedBadge = "PC AGENT"
 
       val ttsSnapshot = ttsManager.state.value
@@ -1956,11 +2039,18 @@ class BenchmarkViewModel(
               ttsManager.enqueueSentence(sentence)
             }
           }
+          val partial = accumulated.toString()
           _uiState.update { state ->
             state.copy(
-              responseText = accumulated.toString(),
+              responseText = partial,
               lastResponseBadge = resolvedBadge,
               pcState = state.pcState.copy(isReachable = true, lastResponseBadge = resolvedBadge),
+              sessionHistory = SessionChatHistory.updateStreamingResponse(
+                history = state.sessionHistory,
+                id = turnId,
+                response = partial,
+                badge = resolvedBadge,
+              ),
               metrics = state.metrics.copy(
                 timeToFirstTokenMs = firstTokenMs,
                 totalGenerationMs = now - startMs,
@@ -1992,6 +2082,7 @@ class BenchmarkViewModel(
         failedWithError = true
         if (ttsActive) ttsManager.cancelQueue()
         val msg = t.message?.takeIf { it.isNotBlank() } ?: t::class.java.simpleName
+        errorMessage = msg
         _uiState.update { state ->
           state.copy(
             // Restore prompt on PC Agent error only if user has not started typing a new one.
@@ -2003,11 +2094,20 @@ class BenchmarkViewModel(
         }
       } finally {
         val totalMs = SystemClock.elapsedRealtime() - startMs
+        val finalResponse = accumulated.toString()
         _uiState.update { state ->
           state.copy(
-            responseText = accumulated.toString(),
+            responseText = finalResponse,
             lastResponseBadge = resolvedBadge,
             pcState = state.pcState.copy(isStreaming = false),
+            sessionHistory = SessionChatHistory.finishTurn(
+              history = state.sessionHistory,
+              id = turnId,
+              response = finalResponse,
+              wasStopped = stoppedByUser,
+              errorText = errorMessage,
+              badge = resolvedBadge,
+            ),
             metrics = state.metrics.copy(
               timeToFirstTokenMs = firstTokenMs,
               totalGenerationMs = totalMs,

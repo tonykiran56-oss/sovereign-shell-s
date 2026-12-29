@@ -7,10 +7,13 @@ import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -20,8 +23,10 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -87,7 +92,10 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
@@ -103,6 +111,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.actions.VoiceCommandInterceptor
 import com.example.audio.VoskAudioRecorder
+import com.example.model.BatteryTempHelper
 import com.example.model.ChatMode
 import com.example.model.ChatTarget
 import com.example.model.EngineState
@@ -110,6 +119,7 @@ import com.example.model.SttEngine
 import com.example.ui.BenchmarkUiState
 import com.example.ui.BenchmarkViewModel
 import com.example.ui.components.CognitiveOrb
+import com.example.ui.components.OrbDialogSheet
 import com.example.ui.components.OrbQuickModelDialog
 import com.example.ui.components.formatMarkdownForDisplay
 import com.example.ui.components.normalizeRmsToAudioLevel
@@ -345,16 +355,128 @@ fun MainOrbScreen(
     val coreState = resolveCoreState(uiState)
     val audioLevel = normalizeRmsToAudioLevel(uiState.sttState.voiceRmsDb)
     val isOffGridStrict = uiState.chatTarget == ChatTarget.PHONE && !uiState.ttsState.isOnlineVoiceMode
+    val modelShortLabel = remember(uiState.modelSpec.displayName) {
+        shortModelLabel(uiState.modelSpec.displayName)
+    }
 
-    Box(
+    // Stage R2 swipeable dialog sheet progress: 0f = closed, 1f = fully open
+    val sheetProgress = remember { Animatable(0f) }
+    val isSheetVisible = sheetProgress.value > 0.005f
+    var batteryTempCelsius by remember { mutableStateOf<Float?>(null) }
+
+    val openSheet: () -> Unit = {
+        batteryTempCelsius = BatteryTempHelper.readBatteryTempCelsius(context)
+        scope.launch {
+            sheetProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+            )
+        }
+    }
+
+    val closeSheet: () -> Unit = {
+        scope.launch {
+            sheetProgress.animateTo(
+                targetValue = 0f,
+                animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+            )
+        }
+    }
+
+    LaunchedEffect(isSheetVisible) {
+        if (isSheetVisible) {
+            batteryTempCelsius = BatteryTempHelper.readBatteryTempCelsius(context)
+        }
+    }
+
+    BackHandler(enabled = isSheetVisible) {
+        closeSheet()
+    }
+
+    val isQuickCommand = remember(uiState.promptText) {
+        VoiceCommandInterceptor.parse(uiState.promptText) != null
+    }
+    val canSend = !uiState.isGenerating &&
+        (uiState.chatTarget == ChatTarget.PC || uiState.isEngineLoaded || isQuickCommand)
+
+    val sharedBottomCapsule: @Composable () -> Unit = {
+        BottomCapsuleBar(
+            promptText = uiState.promptText,
+            activeMode = uiState.activeMode,
+            isListening = uiState.sttState.isListening,
+            isGenerating = uiState.isGenerating,
+            isSpeaking = uiState.ttsState.isSpeaking,
+            ttsEnabled = uiState.ttsState.enabled,
+            canSend = canSend,
+            showPlusMenu = showPlusMenu,
+            onTogglePlusMenu = { showPlusMenu = !showPlusMenu },
+            onDismissPlusMenu = { showPlusMenu = false },
+            onSelectMode = viewModel::selectChatMode,
+            onOpenMemory = onOpenMemory,
+            onPromptChange = viewModel::updatePrompt,
+            onToggleTts = { viewModel.setTtsEnabled(!uiState.ttsState.enabled) },
+            onMicClick = onMicClick,
+            onSend = viewModel::sendPrompt,
+            onStop = {
+                stopMicImmediate(true)
+                viewModel.stopGeneration()
+            },
+        )
+    }
+
+    val density = LocalDensity.current
+
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .background(OledBlack)
             .windowInsetsPadding(WindowInsets.safeDrawing)
             .imePadding(),
     ) {
+        val maxHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
+        val dragRangePx = (maxHeightPx * 0.72f).coerceAtLeast(180f)
+
+        val openSwipeModifier = Modifier.pointerInput(dragRangePx) {
+            detectVerticalDragGestures(
+                onVerticalDrag = { change, dragAmount ->
+                    if (dragAmount < 0f || sheetProgress.value > 0f) {
+                        change.consume()
+                        val next = (sheetProgress.value - dragAmount / dragRangePx).coerceIn(0f, 1f)
+                        scope.launch { sheetProgress.snapTo(next) }
+                    }
+                },
+                onDragEnd = {
+                    if (sheetProgress.value >= 0.16f) openSheet() else closeSheet()
+                },
+                onDragCancel = {
+                    if (sheetProgress.value >= 0.16f) openSheet() else closeSheet()
+                },
+            )
+        }
+
+        val closeSwipeModifier = Modifier.pointerInput(dragRangePx) {
+            detectVerticalDragGestures(
+                onVerticalDrag = { change, dragAmount ->
+                    if (dragAmount > 0f || sheetProgress.value < 1f) {
+                        change.consume()
+                        val next = (sheetProgress.value - dragAmount / dragRangePx).coerceIn(0f, 1f)
+                        scope.launch { sheetProgress.snapTo(next) }
+                    }
+                },
+                onDragEnd = {
+                    if (sheetProgress.value <= 0.84f) closeSheet() else openSheet()
+                },
+                onDragCancel = {
+                    if (sheetProgress.value <= 0.84f) closeSheet() else openSheet()
+                },
+            )
+        }
+
+        // Base main screen (swipe up to open dialog sheet)
         Column(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .then(if (!isSheetVisible) openSwipeModifier else Modifier),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             // Top Bar: Centered `model • LiteRT` pill + Right Settings icon
@@ -385,10 +507,16 @@ fun MainOrbScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(18.dp),
                 ) {
-                    CognitiveOrb(
-                        state = coreState,
-                        audioLevel = audioLevel,
-                    )
+                    // Rule R2.7: Do NOT draw or animate the orb when sheet is opened > 70%.
+                    if (sheetProgress.value <= 0.70f) {
+                        CognitiveOrb(
+                            state = coreState,
+                            audioLevel = audioLevel,
+                            modifier = Modifier.graphicsLayer {
+                                alpha = (1f - (sheetProgress.value / 0.70f)).coerceIn(0f, 1f)
+                            },
+                        )
+                    }
 
                     val hasResponseOrError = uiState.responseText.isNotBlank() ||
                         uiState.lastSentPrompt.isNotBlank() ||
@@ -405,10 +533,29 @@ fun MainOrbScreen(
                                 !uiState.lastResponseBadge.isNullOrBlank() -> uiState.lastResponseBadge
                                 else -> null
                             },
+                            onOpenSheet = openSheet,
                             onClear = viewModel::clearOutput,
                         )
                     }
                 }
+            }
+
+            // Subtle swipe-up affordance pill to open dialog sheet
+            Box(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = openSheet)
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .testTag("open_dialog_sheet_handle"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(width = 36.dp, height = 3.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(Color.White.copy(alpha = 0.18f)),
+                )
             }
 
             // Quiet actionable notice right above the bottom capsule (Rule 5 GPU fallback & TTS missing voice)
@@ -443,41 +590,42 @@ fun MainOrbScreen(
             }
 
             // Bottom capsule: `+`, text field, TTS toggle, Mic / Send / Stop
-            val isQuickCommand = remember(uiState.promptText) {
-                VoiceCommandInterceptor.parse(uiState.promptText) != null
-            }
-            val canSend = !uiState.isGenerating &&
-                (uiState.chatTarget == ChatTarget.PC || uiState.isEngineLoaded || isQuickCommand)
-
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .widthIn(max = 720.dp)
                     .padding(horizontal = 14.dp, vertical = 12.dp),
             ) {
-                BottomCapsuleBar(
-                    promptText = uiState.promptText,
-                    activeMode = uiState.activeMode,
-                    isListening = uiState.sttState.isListening,
-                    isGenerating = uiState.isGenerating,
-                    isSpeaking = uiState.ttsState.isSpeaking,
-                    ttsEnabled = uiState.ttsState.enabled,
-                    canSend = canSend,
-                    showPlusMenu = showPlusMenu,
-                    onTogglePlusMenu = { showPlusMenu = !showPlusMenu },
-                    onDismissPlusMenu = { showPlusMenu = false },
-                    onSelectMode = viewModel::selectChatMode,
-                    onOpenMemory = onOpenMemory,
-                    onPromptChange = viewModel::updatePrompt,
-                    onToggleTts = { viewModel.setTtsEnabled(!uiState.ttsState.enabled) },
-                    onMicClick = onMicClick,
-                    onSend = viewModel::sendPrompt,
-                    onStop = {
-                        stopMicImmediate(true)
-                        viewModel.stopGeneration()
-                    },
-                )
+                if (sheetProgress.value < 0.5f) {
+                    sharedBottomCapsule()
+                } else {
+                    Spacer(modifier = Modifier.height(56.dp))
+                }
             }
+        }
+
+        // Stage R2 Expandable Dialog Sheet overlay
+        if (isSheetVisible) {
+            OrbDialogSheet(
+                uiState = uiState,
+                batteryTempCelsius = batteryTempCelsius,
+                modelLabel = modelShortLabel,
+                headerDragModifier = closeSwipeModifier,
+                onClose = closeSheet,
+                onCopiedMessage = { msg -> viewModel.notifyMessage(msg) },
+                bottomCapsule = {
+                    if (sheetProgress.value >= 0.5f) {
+                        sharedBottomCapsule()
+                    } else {
+                        Spacer(modifier = Modifier.height(56.dp))
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        translationY = (1f - sheetProgress.value) * maxHeightPx
+                    },
+            )
         }
 
         SnackbarHost(
@@ -711,6 +859,7 @@ private fun MinimalResponseCard(
     errorText: String?,
     isGenerating: Boolean,
     sourceBadge: String?,
+    onOpenSheet: () -> Unit,
     onClear: () -> Unit,
 ) {
     val isErrorOnly = responseText.isBlank() && !errorText.isNullOrBlank()
@@ -729,7 +878,9 @@ private fun MinimalResponseCard(
             .widthIn(max = 560.dp)
             .heightIn(max = 204.dp)
             .obsidianBevel(cornerRadius = 16.dp)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .clickable(onClick = onOpenSheet)
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .testTag("minimal_response_card"),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Row(
