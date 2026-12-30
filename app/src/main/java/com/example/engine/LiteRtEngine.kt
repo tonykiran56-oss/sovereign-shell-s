@@ -266,9 +266,9 @@ class LiteRtEngine(
         ConversationConfig(
           systemInstruction = Contents.of(SYSTEM_INSTRUCTION),
           samplerConfig = SamplerConfig(
-            topK = DEFAULT_TOP_K,
-            topP = DEFAULT_TOP_P,
-            temperature = DEFAULT_TEMPERATURE,
+            topK = generationConfig.topK,
+            topP = generationConfig.topP,
+            temperature = generationConfig.temperature,
           ),
           maxOutputToken = generationConfig.maxOutputToken,
           thinkingConfig = ThinkingConfig(

@@ -59,6 +59,8 @@ object ModelCatalog {
             } else {
                 listOf(ComputeBackend.CPU, ComputeBackend.GPU)
             }
+            val revision = obj.optString("revision", "").trim()
+            val recommendedMinRamGb = obj.optInt("recommendedMinRamGb", 0).coerceAtLeast(0)
             result += ModelSpec(
                 id = id,
                 displayName = displayName,
@@ -68,6 +70,8 @@ object ModelCatalog {
                 expectedSha256 = expectedSha256,
                 license = license,
                 supportedBackends = supportedBackends,
+                revision = revision,
+                recommendedMinRamGb = recommendedMinRamGb,
             )
         }
         return result

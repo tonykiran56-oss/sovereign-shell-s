@@ -60,6 +60,7 @@ fun ModelSectionCard(
   onDeletePartial: () -> Unit,
   onCancelImport: () -> Unit = {},
   modifier: Modifier = Modifier,
+  totalRamGb: Int = 0,
 ) {
   val semantic = SovereignTheme.semanticColors
   val isTransferring = transferState is ModelTransferState.CheckingSpace ||
@@ -133,6 +134,9 @@ fun ModelSectionCard(
         InfoTag(
           text = modelSpec.license,
         )
+        modelSpec.shortRevision?.let { rev ->
+          InfoTag(text = "rev $rev")
+        }
         Row(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -152,6 +156,25 @@ fun ModelSectionCard(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+          )
+        }
+      }
+
+      val lowRamWarning = modelSpec.lowRamWarning(totalRamGb)
+      if (!lowRamWarning.isNullOrBlank()) {
+        Surface(
+          color = semantic.warningContainer,
+          shape = RoundedCornerShape(10.dp),
+          border = BorderStroke(1.dp, semantic.warning.copy(alpha = 0.45f)),
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("model_card_low_ram_warning"),
+        ) {
+          Text(
+            text = lowRamWarning,
+            style = MaterialTheme.typography.bodySmall,
+            color = semantic.warning,
+            modifier = Modifier.padding(10.dp),
           )
         }
       }

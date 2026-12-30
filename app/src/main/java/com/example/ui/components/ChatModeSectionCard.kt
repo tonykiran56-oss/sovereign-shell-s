@@ -53,6 +53,7 @@ fun ChatModeSectionCard(
     onAssignModel: (String) -> Unit,
     onDownloadActiveModel: () -> Unit,
     modifier: Modifier = Modifier,
+    totalRamGb: Int = 0,
 ) {
     val semantic = SovereignTheme.semanticColors
     val assignedModelId = modeModelAssignments[activeMode] ?: activeMode.defaultModelId
@@ -172,63 +173,107 @@ fun ChatModeSectionCard(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    catalog.forEach { spec ->
-                        val selected = spec.id == activeSpec?.id
-                        val installed = !localModelsById[spec.id]?.absolutePath.isNullOrBlank()
-                        Surface(
-                            onClick = { onAssignModel(spec.id) },
-                            enabled = !isGenerating,
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (selected) {
-                                MaterialTheme.colorScheme.secondaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.background
-                            },
-                            border = BorderStroke(
-                                width = 1.dp,
-                                color = if (selected) MaterialTheme.colorScheme.secondary else semantic.borderSubtle,
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("mode_model_${spec.id}"),
+                // 2-column grid so 4+ catalog models remain legible on compact phones.
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    catalog.chunked(2).forEach { rowSpecs ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Column(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                verticalArrangement = Arrangement.Center,
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                            ) {
-                                Text(
-                                    text = spec.displayName,
-                                    style = MaterialTheme.typography.labelSmall,
+                            rowSpecs.forEach { spec ->
+                                val selected = spec.id == activeSpec?.id
+                                val installed = !localModelsById[spec.id]?.absolutePath.isNullOrBlank()
+                                val hasLowRamWarning = spec.lowRamWarning(totalRamGb) != null
+                                Surface(
+                                    onClick = { onAssignModel(spec.id) },
+                                    enabled = !isGenerating,
+                                    shape = RoundedCornerShape(10.dp),
                                     color = if (selected) {
-                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                        MaterialTheme.colorScheme.secondaryContainer
                                     } else {
-                                        MaterialTheme.colorScheme.onSurface
+                                        MaterialTheme.colorScheme.background
                                     },
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = if (installed) {
-                                        stringResource(R.string.model_status_downloaded)
-                                    } else {
-                                        ByteFormatter.formatBytes(spec.expectedSizeBytes)
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (installed) {
-                                        MaterialTheme.colorScheme.secondary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    maxLines = 1,
-                                )
+                                    border = BorderStroke(
+                                        width = 1.dp,
+                                        color = when {
+                                            selected -> MaterialTheme.colorScheme.secondary
+                                            hasLowRamWarning -> semantic.warning.copy(alpha = 0.45f)
+                                            else -> semantic.borderSubtle
+                                        },
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(52.dp)
+                                        .testTag("mode_model_${spec.id}"),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        verticalArrangement = Arrangement.Center,
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                    ) {
+                                        Text(
+                                            text = spec.displayName,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (selected) {
+                                                MaterialTheme.colorScheme.onSecondaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurface
+                                            },
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = when {
+                                                installed -> stringResource(R.string.model_status_downloaded)
+                                                hasLowRamWarning -> "${ByteFormatter.formatBytes(spec.expectedSizeBytes)} · <${spec.recommendedMinRamGb} ГБ"
+                                                else -> ByteFormatter.formatBytes(spec.expectedSizeBytes)
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = when {
+                                                installed -> MaterialTheme.colorScheme.secondary
+                                                hasLowRamWarning -> semantic.warning
+                                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                            if (rowSpecs.size == 1) {
+                                Spacer(modifier = Modifier.weight(1f))
                             }
                         }
+                    }
+                }
+            }
+
+            val lowRamMessage = activeSpec?.lowRamWarning(totalRamGb)
+            if (!lowRamMessage.isNullOrBlank()) {
+                Surface(
+                    color = semantic.warningContainer,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, semantic.warning.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("model_low_ram_warning"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Info,
+                            contentDescription = "Предупреждение об ОЗУ",
+                            tint = semantic.warning,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = lowRamMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = semantic.warning,
+                        )
                     }
                 }
             }

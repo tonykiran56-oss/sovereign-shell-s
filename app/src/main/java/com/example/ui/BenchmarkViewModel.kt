@@ -53,6 +53,7 @@ import com.example.model.DeviceRamHelper
 import com.example.model.DownloadProgressState
 import com.example.model.EngineState
 import com.example.model.FolderModelEntry
+import com.example.model.GenerationParamsSettings
 import com.example.model.LocalModelInfo
 import com.example.model.MemoryEntry
 import com.example.model.ModelSpec
@@ -124,6 +125,8 @@ data class BenchmarkUiState(
   val autoCompressEnabled: Boolean = true,
   val lastContextCompressed: Boolean = false,
   val proactiveSettings: ProactiveSettings = ProactiveSettings(),
+  val generationParams: GenerationParamsSettings = GenerationParamsSettings(),
+  val totalRamGb: Int = 0,
   val missingModelNoticeSpec: ModelSpec? = null,
   val ttsState: TtsUiState = TtsUiState(),
   val showOnlineTtsConsentDialog: Boolean = false,
@@ -283,6 +286,8 @@ class BenchmarkViewModel(
       },
       autoCompressEnabled = savedAutoCompressEnabled,
       proactiveSettings = readInitialProactiveSettings(),
+      generationParams = readInitialGenerationParams(),
+      totalRamGb = totalRamGb,
       activeChatId = newChatId(),
       ctxUsage = ChatContextBudgetHelper.estimateUsage(
         nCtx = DeviceRamHelper.autoContextSizeForModel(
@@ -2424,7 +2429,7 @@ class BenchmarkViewModel(
     }
     val activeMode = _uiState.value.activeMode
     val activeSpec = _uiState.value.modelSpec
-    val generationConfig = activeMode.generationConfig
+    val generationConfig = _uiState.value.generationParams.applyTo(activeMode.generationConfig)
     val activeBackend = llmEngine.activeBackend ?: _uiState.value.selectedBackend
     val loadDuration = (_uiState.value.engineState as? EngineState.Ready)?.loadDurationMs
       ?: _uiState.value.metrics.engineLoadMs
@@ -2951,7 +2956,7 @@ class BenchmarkViewModel(
   fun buildDiagnosticReport(): String {
     val state = _uiState.value
     val tts = ttsManager.state.value
-    val activeGenConfig = state.activeMode.generationConfig
+    val activeGenConfig = state.generationParams.applyTo(state.activeMode.generationConfig)
     val mergedMetrics = state.metrics.copy(
       chatModeLabel = state.metrics.chatModeLabel ?: state.activeMode.label,
       modelDisplayName = state.metrics.modelDisplayName ?: state.modelSpec.displayName,
@@ -3011,6 +3016,63 @@ class BenchmarkViewModel(
   }
 
   // ---- Stage R5.2: Foreground-only Proactive alerts ----
+
+  fun updateGenerationParams(next: GenerationParamsSettings) {
+    if (_uiState.value.isGenerating) {
+      _uiState.update { it.copy(transientMessage = "Нельзя менять параметры во время генерации.") }
+      return
+    }
+    val previous = _uiState.value.generationParams
+    val clean = next.normalized()
+    val editor = modePrefs.edit()
+      .putFloat(KEY_GEN_TEMPERATURE, clean.temperature.toFloat())
+      .putInt(KEY_GEN_TOP_K, clean.topK)
+    if (clean.maxOutputTokenOverride != null) {
+      editor.putInt(KEY_GEN_MAX_OUTPUT_TOKENS, clean.maxOutputTokenOverride)
+    } else {
+      editor.remove(KEY_GEN_MAX_OUTPUT_TOKENS)
+    }
+    editor.apply()
+
+    // Temperature & Top-K live on ConversationConfig.samplerConfig: recreate Conversation only (NOT Engine).
+    val samplerChanged = kotlin.math.abs(previous.temperature - clean.temperature) >= 0.001 ||
+      previous.topK != clean.topK
+    if (samplerChanged) {
+      llmEngine.resetConversation()
+      if (_uiState.value.sessionHistory.isNotEmpty()) {
+        needsHistoryReplay = true
+      }
+    }
+    _uiState.update { it.copy(generationParams = clean) }
+  }
+
+  fun resetGenerationParams() {
+    if (_uiState.value.isGenerating) {
+      _uiState.update { it.copy(transientMessage = "Нельзя менять параметры во время генерации.") }
+      return
+    }
+    val defaults = GenerationParamsSettings()
+    updateGenerationParams(defaults)
+    _uiState.update { it.copy(transientMessage = "Параметры генерации сброшены.") }
+  }
+
+  private fun readInitialGenerationParams(): GenerationParamsSettings {
+    val temp = modePrefs.getFloat(
+      KEY_GEN_TEMPERATURE,
+      GenerationParamsSettings.DEFAULT_TEMPERATURE.toFloat(),
+    ).toDouble()
+    val topK = modePrefs.getInt(KEY_GEN_TOP_K, GenerationParamsSettings.DEFAULT_TOP_K)
+    val maxOut = if (modePrefs.contains(KEY_GEN_MAX_OUTPUT_TOKENS)) {
+      modePrefs.getInt(KEY_GEN_MAX_OUTPUT_TOKENS, 0).takeIf { it > 0 }
+    } else {
+      null
+    }
+    return GenerationParamsSettings(
+      temperature = temp,
+      topK = topK,
+      maxOutputTokenOverride = maxOut,
+    ).normalized()
+  }
 
   private fun readInitialProactiveSettings(): ProactiveSettings {
     return ProactiveSettings(
@@ -3215,6 +3277,9 @@ class BenchmarkViewModel(
     private const val KEY_AGENTS_FOLDER_URI = "agents_md_folder_uri"
     private const val KEY_README_INDEXING_ENABLED = "readme_indexing_enabled"
     private const val KEY_AUTO_COMPRESS_75 = "auto_compress_75_enabled"
+    private const val KEY_GEN_TEMPERATURE = "gen_param_temperature"
+    private const val KEY_GEN_TOP_K = "gen_param_top_k"
+    private const val KEY_GEN_MAX_OUTPUT_TOKENS = "gen_param_max_output_tokens"
     private const val KEY_PROACTIVE_ENABLED = "proactive_enabled"
     private const val KEY_PROACTIVE_TEMP_ENABLED = "proactive_temp_enabled"
     private const val KEY_PROACTIVE_LOW_ENABLED = "proactive_low_enabled"

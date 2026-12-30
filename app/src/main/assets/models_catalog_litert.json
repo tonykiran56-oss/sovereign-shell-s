@@ -1,25 +1,53 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "models": [
     {
       "id": "gemma-4-e2b-it",
       "displayName": "Gemma 4 E2B IT",
       "fileName": "gemma-4-E2B-it.litertlm",
+      "revision": "2d74ac41a33d7da82f39f7d5720a04c68514a103",
       "downloadUrl": "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/2d74ac41a33d7da82f39f7d5720a04c68514a103/gemma-4-E2B-it.litertlm",
       "expectedSizeBytes": 2588147712,
       "expectedSha256": "181938105e0eefd105961417e8da75903eacda102c4fce9ce90f50b97139a63c",
       "license": "Apache-2.0",
-      "supportedBackends": ["CPU", "GPU"]
+      "supportedBackends": ["CPU", "GPU"],
+      "recommendedMinRamGb": 0
+    },
+    {
+      "id": "gemma-4-e4b-it",
+      "displayName": "Gemma 4 E4B IT",
+      "fileName": "gemma-4-E4B-it.litertlm",
+      "revision": "2eee7ac325f20eb8c9ac1d0e972f7c84663062da",
+      "downloadUrl": "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/resolve/2eee7ac325f20eb8c9ac1d0e972f7c84663062da/gemma-4-E4B-it.litertlm",
+      "expectedSizeBytes": 3659530240,
+      "expectedSha256": "0b2a8980ce155fd97673d8e820b4d29d9c7d99b8fa6806f425d969b145bd52e0",
+      "license": "Apache-2.0",
+      "supportedBackends": ["CPU", "GPU"],
+      "recommendedMinRamGb": 8
     },
     {
       "id": "qwen-3.5-0.8b",
       "displayName": "Qwen 3.5 0.8B",
       "fileName": "Qwen3.5-0.8B_mixed48_h1024.litertlm",
+      "revision": "",
       "downloadUrl": "https://huggingface.co/litert-community/Qwen3.5-0.8B/resolve/main/Qwen3.5-0.8B_mixed48_h1024.litertlm",
       "expectedSizeBytes": 486539264,
       "expectedSha256": "61c65dbcaa86461184df1b60a82941c5d3e65fb535411d1b2192ccf222e98b35",
       "license": "Apache-2.0",
-      "supportedBackends": ["CPU"]
+      "supportedBackends": ["CPU"],
+      "recommendedMinRamGb": 0
+    },
+    {
+      "id": "lfm2.5-1.2b-instruct",
+      "displayName": "LFM2.5 1.2B",
+      "fileName": "LFM2.5-1.2B-Instruct_int4.litertlm",
+      "revision": "a986969f90e60e694169b22e38b60a86e65c0448",
+      "downloadUrl": "https://huggingface.co/litert-community/LFM2.5-1.2B-Instruct/resolve/a986969f90e60e694169b22e38b60a86e65c0448/LFM2.5-1.2B-Instruct_int4.litertlm",
+      "expectedSizeBytes": 736015744,
+      "expectedSha256": "a28b5c59ac204e2e51c1f98d2d6db6982f0e12da59a268fe498edcb33237e906",
+      "license": "LFM Open License v1.0",
+      "supportedBackends": ["CPU"],
+      "recommendedMinRamGb": 0
     }
   ]
 }

@@ -56,7 +56,7 @@ class BackendPolicyAndFolderImportTest {
     @Test
     fun catalogAssetMarksQwenCpuOnlyAndGemmaCpuAndGpu() {
         val catalog = ModelCatalog.loadFromAssets(app)
-        assertEquals(2, catalog.size)
+        assertEquals(4, catalog.size)
 
         val gemma = catalog.first { it.id == ModelSpec.GEMMA_4_E2B_IT.id }
         val qwen = catalog.first { it.id == ModelSpec.QWEN_3_5_0_8B.id }

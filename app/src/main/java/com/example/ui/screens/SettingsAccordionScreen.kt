@@ -75,6 +75,7 @@ import com.example.ui.BenchmarkViewModel
 import com.example.ui.components.AboutSettingsSectionBody
 import com.example.ui.components.BackendSectionCard
 import com.example.ui.components.ChatModeSectionCard
+import com.example.ui.components.GenerationParamsCard
 import com.example.ui.components.MemorySettingsSectionBody
 import com.example.ui.components.MetricsSectionCard
 import com.example.ui.components.ModelSectionCard
@@ -303,6 +304,7 @@ fun SettingsAccordionScreen(
                                 onSelectMode = benchmarkViewModel::selectChatMode,
                                 onAssignModel = benchmarkViewModel::assignModelToCurrentMode,
                                 onDownloadActiveModel = { benchmarkViewModel.startOrResumeDownload(false) },
+                                totalRamGb = uiState.totalRamGb,
                             )
                             ModelSectionCard(
                                 modelSpec = uiState.modelSpec,
@@ -315,6 +317,7 @@ fun SettingsAccordionScreen(
                                 onDeleteModel = benchmarkViewModel::deleteModelFile,
                                 onDeletePartial = benchmarkViewModel::deletePartialFile,
                                 onCancelImport = benchmarkViewModel::cancelTransfer,
+                                totalRamGb = uiState.totalRamGb,
                             )
                             ModelsFolderCard(
                                 folderState = uiState.folderState,
@@ -340,6 +343,13 @@ fun SettingsAccordionScreen(
                                 onSwitchToCpu = benchmarkViewModel::switchToCpuAndLoad,
                                 allowedBackends = uiState.allowedBackends,
                                 restrictionNote = uiState.backendRestrictionNote,
+                            )
+                            GenerationParamsCard(
+                                params = uiState.generationParams,
+                                activeMode = uiState.activeMode,
+                                isGenerating = uiState.isGenerating,
+                                onUpdateParams = benchmarkViewModel::updateGenerationParams,
+                                onResetParams = benchmarkViewModel::resetGenerationParams,
                             )
                             MetricsSectionCard(
                                 metrics = uiState.metrics,

@@ -5,8 +5,8 @@ package com.example.model
  * and confirmed model architectures in the local catalog.
  */
 object VisionCapabilityHelper {
-  private val VERIFIED_VISION_MODEL_IDS = setOf("gemma-4-e2b-it")
-  private val VERIFIED_VISION_FILE_NAMES = setOf("gemma-4-e2b-it.litertlm")
+  private val VERIFIED_VISION_MODEL_IDS = setOf("gemma-4-e2b-it", "gemma-4-e4b-it")
+  private val VERIFIED_VISION_FILE_NAMES = setOf("gemma-4-e2b-it.litertlm", "gemma-4-e4b-it.litertlm")
 
   /**
    * Returns true only when the selected model is verified to include an on-demand

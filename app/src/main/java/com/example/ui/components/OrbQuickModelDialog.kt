@@ -205,6 +205,16 @@ fun OrbQuickModelDialog(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = TextMuted,
                                     )
+                                    val lowRam = spec.lowRamWarning(uiState.totalRamGb)
+                                    if (!lowRam.isNullOrBlank()) {
+                                        Text(
+                                            text = "Мало ОЗУ: рекомендуется ≥ ${spec.recommendedMinRamGb} ГБ",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = AmberWarmup,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                             }
                             if (selected) {

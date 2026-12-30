@@ -11,7 +11,18 @@ data class ModelSpec(
   val expectedSha256: String,
   val license: String,
   val supportedBackends: List<ComputeBackend> = listOf(ComputeBackend.CPU, ComputeBackend.GPU),
+  val revision: String = "",
+  val recommendedMinRamGb: Int = 0,
 ) {
+  fun lowRamWarning(totalRamGb: Int): String? {
+    if (recommendedMinRamGb <= 0 || totalRamGb <= 0) return null
+    if (totalRamGb >= recommendedMinRamGb) return null
+    return "Для $displayName рекомендуется от $recommendedMinRamGb ГБ ОЗУ (на устройстве $totalRamGb ГБ) — возможны вылеты (OOM)."
+  }
+
+  val shortRevision: String?
+    get() = revision.trim().takeIf { it.isNotEmpty() }?.take(7)
+
   companion object {
     val GEMMA_4_E2B_IT = ModelSpec(
       id = "gemma-4-e2b-it",
@@ -22,6 +33,20 @@ data class ModelSpec(
       expectedSha256 = "181938105e0eefd105961417e8da75903eacda102c4fce9ce90f50b97139a63c",
       license = "Apache-2.0",
       supportedBackends = listOf(ComputeBackend.CPU, ComputeBackend.GPU),
+      revision = "2d74ac41a33d7da82f39f7d5720a04c68514a103",
+    )
+
+    val GEMMA_4_E4B_IT = ModelSpec(
+      id = "gemma-4-e4b-it",
+      displayName = "Gemma 4 E4B IT",
+      fileName = "gemma-4-E4B-it.litertlm",
+      downloadUrl = "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/resolve/2eee7ac325f20eb8c9ac1d0e972f7c84663062da/gemma-4-E4B-it.litertlm",
+      expectedSizeBytes = 3_659_530_240L,
+      expectedSha256 = "0b2a8980ce155fd97673d8e820b4d29d9c7d99b8fa6806f425d969b145bd52e0",
+      license = "Apache-2.0",
+      supportedBackends = listOf(ComputeBackend.CPU, ComputeBackend.GPU),
+      revision = "2eee7ac325f20eb8c9ac1d0e972f7c84663062da",
+      recommendedMinRamGb = 8,
     )
 
     val QWEN_3_5_0_8B = ModelSpec(
@@ -33,9 +58,28 @@ data class ModelSpec(
       expectedSha256 = "61c65dbcaa86461184df1b60a82941c5d3e65fb535411d1b2192ccf222e98b35",
       license = "Apache-2.0",
       supportedBackends = listOf(ComputeBackend.CPU),
+      // TODO: Pin exact Hugging Face commit SHA for Qwen3.5-0.8B_mixed48_h1024.litertlm when confirmed.
+      revision = "",
     )
 
-    val DEFAULT_CATALOG: List<ModelSpec> = listOf(GEMMA_4_E2B_IT, QWEN_3_5_0_8B)
+    val LFM_2_5_1_2B = ModelSpec(
+      id = "lfm2.5-1.2b-instruct",
+      displayName = "LFM2.5 1.2B",
+      fileName = "LFM2.5-1.2B-Instruct_int4.litertlm",
+      downloadUrl = "https://huggingface.co/litert-community/LFM2.5-1.2B-Instruct/resolve/a986969f90e60e694169b22e38b60a86e65c0448/LFM2.5-1.2B-Instruct_int4.litertlm",
+      expectedSizeBytes = 736_015_744L,
+      expectedSha256 = "a28b5c59ac204e2e51c1f98d2d6db6982f0e12da59a268fe498edcb33237e906",
+      license = "LFM Open License v1.0",
+      supportedBackends = listOf(ComputeBackend.CPU),
+      revision = "a986969f90e60e694169b22e38b60a86e65c0448",
+    )
+
+    val DEFAULT_CATALOG: List<ModelSpec> = listOf(
+      GEMMA_4_E2B_IT,
+      GEMMA_4_E4B_IT,
+      QWEN_3_5_0_8B,
+      LFM_2_5_1_2B,
+    )
   }
 }
 
@@ -43,7 +87,62 @@ data class GenerationConfig(
   val enableThinking: Boolean,
   val thinkingTokenBudget: Int,
   val maxOutputToken: Int,
+  val temperature: Double = GenerationParamsSettings.DEFAULT_TEMPERATURE,
+  val topK: Int = GenerationParamsSettings.DEFAULT_TOP_K,
+  val topP: Double = GenerationParamsSettings.DEFAULT_TOP_P,
 )
+
+/**
+ * User-configurable LiteRT-LM 0.20.0 sampling and output-length parameters.
+ *  - `temperature` and `topK` live on `ConversationConfig.samplerConfig` -> require recreating
+ *    `Conversation` (NOT reloading `Engine`).
+ *  - `maxOutputToken` is passed on `ConversationConfig` and per `sendMessageAsync(...)` call.
+ *  - Context window size (`EngineConfig.maxNumTokens`) is strictly separate and requires reloading `Engine`.
+ */
+data class GenerationParamsSettings(
+  val temperature: Double = DEFAULT_TEMPERATURE,
+  val topK: Int = DEFAULT_TOP_K,
+  val maxOutputTokenOverride: Int? = null,
+) {
+  fun normalized(): GenerationParamsSettings = copy(
+    temperature = ((temperature * 20.0).let { kotlin.math.round(it) } / 20.0)
+      .coerceIn(MIN_TEMPERATURE, MAX_TEMPERATURE),
+    topK = topK.coerceIn(MIN_TOP_K, MAX_TOP_K),
+    maxOutputTokenOverride = maxOutputTokenOverride?.coerceIn(MIN_MAX_OUTPUT_TOKENS, MAX_MAX_OUTPUT_TOKENS),
+  )
+
+  fun applyTo(base: GenerationConfig): GenerationConfig {
+    val clean = normalized()
+    return base.copy(
+      temperature = clean.temperature,
+      topK = clean.topK,
+      maxOutputToken = clean.maxOutputTokenOverride ?: base.maxOutputToken,
+    )
+  }
+
+  fun isDefault(): Boolean {
+    val clean = normalized()
+    return kotlin.math.abs(clean.temperature - DEFAULT_TEMPERATURE) < 0.001 &&
+      clean.topK == DEFAULT_TOP_K &&
+      clean.maxOutputTokenOverride == null
+  }
+
+  companion object {
+    const val MIN_TEMPERATURE = 0.0
+    const val MAX_TEMPERATURE = 1.5
+    const val DEFAULT_TEMPERATURE = 0.7
+
+    const val MIN_TOP_K = 1
+    const val MAX_TOP_K = 100
+    const val DEFAULT_TOP_K = 40
+
+    const val DEFAULT_TOP_P = 0.95
+
+    const val MIN_MAX_OUTPUT_TOKENS = 64
+    const val MAX_MAX_OUTPUT_TOKENS = 2048
+    const val MAX_OUTPUT_TOKENS_STEP = 64
+  }
+}
 
 enum class ChatMode(
   val label: String,

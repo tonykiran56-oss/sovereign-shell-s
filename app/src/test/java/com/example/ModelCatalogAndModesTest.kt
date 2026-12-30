@@ -45,7 +45,7 @@ class ModelCatalogAndModesTest {
     @Test
     fun catalogAssetContainsExactlyTwoExpectedModels() {
         val fromAssets = ModelCatalog.loadFromAssets(app)
-        assertEquals(2, fromAssets.size)
+        assertEquals(4, fromAssets.size)
 
         val rawFile = File("src/main/assets/models_catalog_litert.json")
         if (rawFile.exists()) {
@@ -104,7 +104,7 @@ class ModelCatalogAndModesTest {
     fun defaultViewModelUsesChatModeQwenAndCpuBackend() {
         val vm = BenchmarkViewModel(app)
         val state = vm.uiState.value
-        assertEquals(2, state.modelCatalog.size)
+        assertEquals(4, state.modelCatalog.size)
         assertEquals(ChatMode.CHAT, state.activeMode)
         assertEquals(ModelSpec.QWEN_3_5_0_8B.id, state.modelSpec.id)
         assertEquals(ComputeBackend.CPU, state.selectedBackend)
