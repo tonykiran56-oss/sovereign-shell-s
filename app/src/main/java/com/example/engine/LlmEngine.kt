@@ -1,5 +1,6 @@
 package com.example.engine
 
+import com.example.actions.RawToolCall
 import com.example.model.ChatMode
 import com.example.model.ComputeBackend
 import com.example.model.GenerationConfig
@@ -25,6 +26,15 @@ interface LlmEngine {
     generationConfig: GenerationConfig,
     imageBytes: ByteArray?,
   ): Flow<String> = generate(prompt, generationConfig)
+
+  /**
+   * Queries an isolated, non-executing tool-calling conversation on [rawUserPrompt] ONLY.
+   * RAG context, file contents, and chat history MUST NEVER be passed here.
+   */
+  suspend fun proposeToolCall(
+    rawUserPrompt: String,
+    systemInstruction: String,
+  ): RawToolCall? = null
 
   fun cancel()
 

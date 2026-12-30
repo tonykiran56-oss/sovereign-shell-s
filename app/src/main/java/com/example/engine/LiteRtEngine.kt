@@ -2,6 +2,7 @@ package com.example.engine
 
 import android.content.Context
 import android.os.SystemClock
+import com.example.actions.RawToolCall
 import com.example.model.ComputeBackend
 import com.example.model.GenerationConfig
 import com.google.ai.edge.litertlm.Backend
@@ -13,6 +14,7 @@ import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.google.ai.edge.litertlm.ThinkingConfig
+import com.google.ai.edge.litertlm.ToolChoice
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
@@ -178,12 +180,14 @@ class LiteRtEngine(
           contents = multimodalContents,
           maxOutputToken = generationConfig.maxOutputToken,
           thinkingConfig = thinkingConfig,
+          toolChoice = ToolChoice.None,
         )
       } else {
         activeConversation.sendMessageAsync(
           text = prompt,
           maxOutputToken = generationConfig.maxOutputToken,
           thinkingConfig = thinkingConfig,
+          toolChoice = ToolChoice.None,
         )
       }
       responseFlow.collect { message ->
@@ -221,6 +225,58 @@ class LiteRtEngine(
       doneSignal.complete(Unit)
     }
   }.flowOn(Dispatchers.IO)
+
+  override suspend fun proposeToolCall(
+    rawUserPrompt: String,
+    systemInstruction: String,
+  ): RawToolCall? = withContext(Dispatchers.IO) {
+    val trimmed = rawUserPrompt.trim()
+    if (trimmed.isEmpty()) return@withContext null
+
+    lifecycleMutex.withLock {
+      val activeEngine = engine
+      if (!initializedFlag.get() || activeEngine == null || engineClosedFlag.get() || generatingFlag.get()) {
+        return@withLock null
+      }
+
+      var toolConversation: Conversation? = null
+      try {
+        toolConversation = activeEngine.createConversation(
+          ConversationConfig(
+            systemInstruction = Contents.of(systemInstruction),
+            tools = LiteRtToolBridge.toolProviders(),
+            samplerConfig = SamplerConfig(
+              topK = 20,
+              topP = 0.9,
+              temperature = 0.0,
+            ),
+            automaticToolCalling = false,
+            maxOutputToken = 128,
+            thinkingConfig = ThinkingConfig(
+              enableThinking = false,
+              thinkingTokenBudget = 0,
+            ),
+          ),
+        )
+        val response = toolConversation.sendMessage(
+          text = trimmed,
+          maxOutputToken = 128,
+          thinkingConfig = ThinkingConfig(enableThinking = false, thinkingTokenBudget = 0),
+          toolChoice = ToolChoice.Auto,
+        )
+        val firstCall = response.toolCalls.firstOrNull() ?: return@withLock null
+        RawToolCall(name = firstCall.name, arguments = firstCall.arguments)
+      } catch (_: Throwable) {
+        null
+      } finally {
+        try {
+          toolConversation?.close()
+        } catch (_: Throwable) {
+          // Best-effort cleanup of isolated tool-routing conversation.
+        }
+      }
+    }
+  }
 
   override fun cancel() {
     cancelRequested.set(true)

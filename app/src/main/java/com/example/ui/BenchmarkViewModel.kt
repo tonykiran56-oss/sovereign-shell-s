@@ -11,8 +11,13 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
 import com.example.R
+import com.example.actions.DeviceToolAllowlist
 import com.example.actions.InterceptedVoiceCommand
+import com.example.actions.PendingToolConfirmation
 import com.example.actions.QuickActionsHelper
+import com.example.actions.ToolInputSource
+import com.example.actions.ToolValidationResult
+import com.example.actions.ValidatedDeviceTool
 import com.example.actions.VoiceCommandInterceptor
 import com.example.actions.VolumeAction
 import com.example.audio.StreamSentenceBuffer
@@ -134,6 +139,7 @@ data class BenchmarkUiState(
   val sttState: SttUiState = SttUiState(),
   val chatTarget: ChatTarget = ChatTarget.PHONE,
   val pendingAttachment: PendingAttachment? = null,
+  val pendingToolConfirmation: PendingToolConfirmation? = null,
   val pcState: PcAgentUiState = PcAgentUiState(),
   val isFlashlightOn: Boolean = false,
   val lastResponseFromQuickAction: Boolean = false,
@@ -447,6 +453,7 @@ class BenchmarkViewModel(
       state.copy(
         chatTarget = target,
         pendingAttachment = if (target == ChatTarget.PC) null else state.pendingAttachment,
+        pendingToolConfirmation = if (target == ChatTarget.PC) null else state.pendingToolConfirmation,
         missingModelNoticeSpec = if (target == ChatTarget.PC) null else state.missingModelNoticeSpec,
         pcState = state.pcState.copy(errorMessage = null),
         transientMessage = if (droppedAttachment) {
@@ -2313,6 +2320,81 @@ class BenchmarkViewModel(
     }
   }
 
+  /**
+   * Executes a validated tool call ONLY after explicit user confirmation from the UI card.
+   */
+  fun confirmPendingToolCall() {
+    val pending = _uiState.value.pendingToolConfirmation ?: return
+    _uiState.update { it.copy(pendingToolConfirmation = null) }
+    val app = getApplication<Application>()
+    when (val tool = pending.tool) {
+      is ValidatedDeviceTool.SetFlashlight -> {
+        QuickActionsHelper.toggleFlashlight(app, tool.enable)
+          .onSuccess { enabled ->
+            _uiState.update { it.copy(isFlashlightOn = enabled) }
+            showQuickActionReply(
+              if (enabled) "Фонарик включён." else "Фонарик выключен.",
+              speak = true,
+            )
+          }
+          .onFailure { err ->
+            showQuickActionReply(
+              "Фонарик недоступен: ${err.message ?: err::class.java.simpleName}",
+              speak = false,
+            )
+          }
+      }
+      is ValidatedDeviceTool.SetTimer -> {
+        val label = tool.label.ifBlank { DeviceToolAllowlist.DEFAULT_LABEL }
+        QuickActionsHelper.setTimer(app, tool.minutes, label)
+          .onSuccess { msg -> showQuickActionReply(msg, speak = true) }
+          .onFailure { err ->
+            showQuickActionReply(err.message ?: "Ошибка таймера", speak = false)
+          }
+      }
+      is ValidatedDeviceTool.SetAlarm -> {
+        val label = tool.label.ifBlank { DeviceToolAllowlist.DEFAULT_LABEL }
+        QuickActionsHelper.setAlarm(app, tool.hour, tool.minute, label)
+          .onSuccess { msg -> showQuickActionReply(msg, speak = true) }
+          .onFailure { err ->
+            showQuickActionReply(err.message ?: "Ошибка будильника", speak = false)
+          }
+      }
+      is ValidatedDeviceTool.AdjustVolume -> {
+        val dir = when (tool.action) {
+          VolumeAction.UP -> AudioManager.ADJUST_RAISE
+          VolumeAction.DOWN -> AudioManager.ADJUST_LOWER
+          VolumeAction.MUTE -> AudioManager.ADJUST_TOGGLE_MUTE
+        }
+        QuickActionsHelper.adjustVolume(app, dir)
+          .onSuccess {
+            val label = when (tool.action) {
+              VolumeAction.UP -> "Громкость увеличена."
+              VolumeAction.DOWN -> "Громкость уменьшена."
+              VolumeAction.MUTE -> "Режим звука переключён."
+            }
+            showQuickActionReply(label, speak = false)
+          }
+          .onFailure { err ->
+            showQuickActionReply("Ошибка громкости: ${err.message}", speak = false)
+          }
+      }
+      is ValidatedDeviceTool.SaveNote -> {
+        saveQuickNoteToMemory(tool.text)
+      }
+    }
+  }
+
+  fun dismissPendingToolCall() {
+    val pending = _uiState.value.pendingToolConfirmation ?: return
+    _uiState.update {
+      it.copy(
+        pendingToolConfirmation = null,
+        transientMessage = "Отменено: ${pending.tool.displayTitle}",
+      )
+    }
+  }
+
   private fun showQuickActionReply(reply: String, speak: Boolean) {
     val quickTurnId = pendingQuickTurnId
     val chatId = _uiState.value.activeChatId
@@ -2491,6 +2573,63 @@ class BenchmarkViewModel(
     )
     val modelContextLimit = currentModelContextLimit(activeSpec)
     generationJob = viewModelScope.launch {
+      // Stage 6.5 Level 2 Tool Calling: runs strictly on direct userPrompt ONLY (never RAG, files, history, or PC mode).
+      // Requires Gemma 4 and explicit user confirmation before executing any action.
+      val canQueryToolRouter = DeviceToolAllowlist.shouldQueryModelForTool(
+        rawInput = userPrompt,
+        source = ToolInputSource.USER_TEXT,
+        modelSpec = activeSpec,
+        hasFileAttachment = pendingAttachment != null,
+        isPcMode = false,
+      )
+      if (canQueryToolRouter) {
+        val rawToolCall = llmEngine.proposeToolCall(
+          rawUserPrompt = userPrompt,
+          systemInstruction = DeviceToolAllowlist.ROUTER_SYSTEM_INSTRUCTION,
+        )
+        if (rawToolCall != null) {
+          when (val validation = DeviceToolAllowlist.validate(rawToolCall)) {
+            is ToolValidationResult.Accepted -> {
+              val pending = PendingToolConfirmation(
+                id = UUID.randomUUID().toString(),
+                tool = validation.tool,
+                sourceUserPrompt = userPrompt,
+                createdAtMs = System.currentTimeMillis(),
+              )
+              val confirmationText =
+                "Предложено действие: ${validation.tool.confirmationSummary}. Подтвердите выполнение."
+              var finishedTurn: ChatSessionTurn? = null
+              _uiState.update { state ->
+                val updatedHistory = SessionChatHistory.finishTurn(
+                  history = state.sessionHistory,
+                  id = turnId,
+                  response = confirmationText,
+                  wasStopped = false,
+                  badge = "ПОДТВЕРЖДЕНИЕ",
+                )
+                finishedTurn = updatedHistory.lastOrNull { it.id == turnId }
+                withCtxUsage(
+                  state.copy(
+                    pendingToolConfirmation = pending,
+                    responseText = confirmationText,
+                    lastResponseBadge = "ПОДТВЕРЖДЕНИЕ",
+                    lastResponseFromQuickAction = false,
+                    sessionHistory = updatedHistory,
+                    transientMessage = "Подтвердите действие: ${validation.tool.displayTitle}",
+                  )
+                )
+              }
+              persistTurnAsync(chatId, finishedTurn)
+              return@launch
+            }
+            is ToolValidationResult.Rejected -> {
+              _uiState.update { it.copy(transientMessage = validation.reason) }
+              // Fall through to regular chat response; never execute rejected calls.
+            }
+          }
+        }
+      }
+
       val (ragPrompt, ragCount) = if (useRag && userPrompt.isNotBlank()) {
         withContext(Dispatchers.IO) {
           if (includeReadme) {

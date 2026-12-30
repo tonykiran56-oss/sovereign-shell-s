@@ -1,5 +1,10 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -131,6 +136,7 @@ import com.example.model.BatteryTempHelper
 import com.example.model.ChatMode
 import com.example.model.ChatTarget
 import com.example.model.EngineState
+import com.example.actions.PendingToolConfirmation
 import com.example.model.PendingAttachment
 import com.example.model.SttEngine
 import com.example.ui.BenchmarkUiState
@@ -436,6 +442,14 @@ fun MainOrbScreen(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            val pendingTool = uiState.pendingToolConfirmation
+            if (uiState.chatTarget == ChatTarget.PHONE && pendingTool != null) {
+                ToolConfirmationCard(
+                    pending = pendingTool,
+                    onConfirm = viewModel::confirmPendingToolCall,
+                    onDismiss = viewModel::dismissPendingToolCall,
+                )
+            }
             val attachment = uiState.pendingAttachment
             if (uiState.chatTarget == ChatTarget.PHONE && attachment != null) {
                 PendingAttachmentChip(
@@ -1140,6 +1154,70 @@ private fun MinimalResponseCard(
                         .verticalScroll(rememberScrollState())
                         .testTag("response_output_text"),
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToolConfirmationCard(
+    pending: PendingToolConfirmation,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Surface(
+        color = ObsidianSurface90,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, AmberWarmup.copy(alpha = 0.65f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp)
+            .testTag("tool_confirm_card"),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "Подтвердите действие • ${pending.tool.displayTitle}",
+                style = MaterialTheme.typography.labelMedium,
+                color = AmberWarmup,
+            )
+            Text(
+                text = pending.tool.confirmationSummary,
+                style = MaterialTheme.typography.bodySmall,
+                color = TextPrimary,
+                modifier = Modifier.testTag("tool_confirm_summary"),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, TitaniumBorder),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("tool_confirm_cancel_button"),
+                ) {
+                    Text(text = "Отмена", color = TextSecondary, maxLines = 1)
+                }
+                Button(
+                    onClick = onConfirm,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = BioluminescentCyan,
+                        contentColor = Color(0xFF001C22),
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("tool_confirm_execute_button"),
+                ) {
+                    Text(text = "Выполнить", maxLines = 1)
+                }
             }
         }
     }
