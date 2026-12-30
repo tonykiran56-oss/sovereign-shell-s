@@ -24,6 +24,7 @@ import com.example.audio.TtsVoiceMode
 import com.example.audio.VoiceSessionController
 import com.example.data.AgentsMdLoadResult
 import com.example.data.AgentsMdLoader
+import com.example.data.AttachmentLoader
 import com.example.data.ChatHistoryDatabaseHelper
 import com.example.data.MemoryDatabaseHelper
 import com.example.data.ModelCatalog
@@ -60,6 +61,7 @@ import com.example.model.ModelsFolderState
 import com.example.model.ModelVerificationStatus
 import com.example.model.BatteryStatusSnapshot
 import com.example.model.PcAgentUiState
+import com.example.model.PendingAttachment
 import com.example.model.ProactiveAlert
 import com.example.model.ProactiveMonitor
 import com.example.model.ProactiveRulesEngine
@@ -68,6 +70,7 @@ import com.example.model.ProactiveTriggerType
 import com.example.model.ReturnSummaryContext
 import com.example.model.SessionChatHistory
 import com.example.model.SttEngine
+import com.example.model.VisionCapabilityHelper
 import com.example.nativebridge.VoskSttEngine
 import com.example.network.LlmNetworkClient
 import com.example.network.PcAddressValidator
@@ -126,6 +129,7 @@ data class BenchmarkUiState(
   val showOnlineTtsConsentDialog: Boolean = false,
   val sttState: SttUiState = SttUiState(),
   val chatTarget: ChatTarget = ChatTarget.PHONE,
+  val pendingAttachment: PendingAttachment? = null,
   val pcState: PcAgentUiState = PcAgentUiState(),
   val isFlashlightOn: Boolean = false,
   val lastResponseFromQuickAction: Boolean = false,
@@ -148,6 +152,12 @@ data class BenchmarkUiState(
 
   val isAgentsMdActive: Boolean
     get() = agentsMdEnabled && agentsMdContent.isNotBlank()
+
+  val canAttachPhoto: Boolean
+    get() = chatTarget == ChatTarget.PHONE && VisionCapabilityHelper.supportsVision(modelSpec)
+
+  val photoUnavailableReason: String?
+    get() = VisionCapabilityHelper.unavailableReason(modelSpec, chatTarget)
 }
 
 class BenchmarkViewModel(
@@ -206,6 +216,10 @@ class BenchmarkViewModel(
     ) -> kotlinx.coroutines.flow.Flow<com.example.network.PcCommandResponse>,
   ) {
     pcCommandSender = sender
+  }
+
+  internal fun setPendingAttachmentForTest(attachment: PendingAttachment?) {
+    _uiState.update { it.copy(pendingAttachment = attachment) }
   }
 
   private val deviceInfo = DeviceInfo(
@@ -423,11 +437,100 @@ class BenchmarkViewModel(
     }
     modePrefs.edit().putString(KEY_CHAT_TARGET, target.name).apply()
     _uiState.update { state ->
+      val droppedAttachment = target == ChatTarget.PC && state.pendingAttachment != null
       state.copy(
         chatTarget = target,
+        pendingAttachment = if (target == ChatTarget.PC) null else state.pendingAttachment,
         missingModelNoticeSpec = if (target == ChatTarget.PC) null else state.missingModelNoticeSpec,
         pcState = state.pcState.copy(errorMessage = null),
+        transientMessage = if (droppedAttachment) {
+          "Вложение снято: в режиме ПК вложения недоступны."
+        } else {
+          state.transientMessage
+        },
       )
+    }
+  }
+
+  fun clearPendingAttachment() {
+    _uiState.update { it.copy(pendingAttachment = null) }
+  }
+
+  fun attachTextFile(uri: Uri) {
+    if (_uiState.value.chatTarget == ChatTarget.PC) {
+      _uiState.update { it.copy(transientMessage = "Вложения недоступны в режиме ПК.") }
+      return
+    }
+    if (_uiState.value.isGenerating) {
+      _uiState.update { it.copy(transientMessage = "Сначала остановите генерацию.") }
+      return
+    }
+    val maxChars = AttachmentLoader.maxCharsForContext(currentModelContextLimit(_uiState.value.modelSpec))
+    viewModelScope.launch {
+      val result = withContext(Dispatchers.IO) {
+        AttachmentLoader.loadTextFile(getApplication(), uri, maxChars)
+      }
+      result
+        .onSuccess { attachment ->
+          val notice = if (attachment.truncated) {
+            "Файл «${attachment.displayName}» обрезан до ${attachment.content.length} из ${attachment.originalLength} симв. (лимит контекста)."
+          } else {
+            null
+          }
+          _uiState.update { state ->
+            if (state.chatTarget == ChatTarget.PC) {
+              state.copy(transientMessage = "Вложения недоступны в режиме ПК.")
+            } else {
+              state.copy(
+                pendingAttachment = attachment,
+                transientMessage = notice ?: state.transientMessage,
+              )
+            }
+          }
+        }
+        .onFailure { err ->
+          val msg = err.message?.takeIf { it.isNotBlank() } ?: "Не удалось прочитать файл."
+          _uiState.update { it.copy(transientMessage = msg) }
+        }
+    }
+  }
+
+  fun attachPhoto(uri: Uri) {
+    val current = _uiState.value
+    if (current.chatTarget == ChatTarget.PC) {
+      _uiState.update { it.copy(transientMessage = "Вложения недоступны в режиме ПК.") }
+      return
+    }
+    if (!VisionCapabilityHelper.supportsVision(current.modelSpec)) {
+      val reason = VisionCapabilityHelper.unavailableReason(current.modelSpec, current.chatTarget)
+      _uiState.update { it.copy(transientMessage = reason) }
+      return
+    }
+    if (current.isGenerating) {
+      _uiState.update { it.copy(transientMessage = "Сначала остановите генерацию.") }
+      return
+    }
+    viewModelScope.launch {
+      val result = withContext(Dispatchers.IO) {
+        AttachmentLoader.loadPhoto(getApplication(), uri)
+      }
+      result
+        .onSuccess { attachment ->
+          _uiState.update { state ->
+            if (state.chatTarget == ChatTarget.PC || !VisionCapabilityHelper.supportsVision(state.modelSpec)) {
+              state.copy(
+                pendingAttachment = null,
+                transientMessage = VisionCapabilityHelper.unavailableReason(state.modelSpec, state.chatTarget),
+              )
+            } else {
+              state.copy(pendingAttachment = attachment)
+            }
+          }
+        }
+        .onFailure { err ->
+          val msg = err.message?.takeIf { it.isNotBlank() } ?: "Не удалось загрузить фото."
+          _uiState.update { it.copy(transientMessage = msg) }
+        }
     }
   }
 
@@ -610,11 +713,20 @@ class BenchmarkViewModel(
     }
     val isModelMissing = targetLocal.absolutePath.isNullOrBlank() && _uiState.value.chatTarget == ChatTarget.PHONE
     _uiState.update { state ->
+      val dropPhoto = state.pendingAttachment is PendingAttachment.Photo &&
+        !VisionCapabilityHelper.supportsVision(targetSpec)
+      val nextAttachment = if (dropPhoto) null else state.pendingAttachment
+      val dropPhotoNote = if (dropPhoto) {
+        "Фото снято: ${targetSpec.displayName} не поддерживает изображения."
+      } else {
+        null
+      }
       state.copy(
         activeMode = mode,
         modelSpec = targetSpec,
         localModelsById = allLocal,
         localModel = targetLocal,
+        pendingAttachment = nextAttachment,
         availableStorageBytes = activeModelManager(targetSpec.id).getAvailableStorageBytes(),
         selectedBackend = resolvedBackend,
         allowedBackends = allowed,
@@ -622,6 +734,7 @@ class BenchmarkViewModel(
         missingModelNoticeSpec = if (isModelMissing) targetSpec else null,
         lastErrorText = null,
         transientMessage = when {
+          dropPhotoNote != null -> dropPhotoNote
           switchedFromGpu && isModelMissing ->
             "${BackendPolicy.switchedFromGpuMessage(targetSpec, targetLocal)} Модель не скачана."
           switchedFromGpu ->
@@ -665,11 +778,20 @@ class BenchmarkViewModel(
     }
     val isModelMissing = targetLocal.absolutePath.isNullOrBlank() && _uiState.value.chatTarget == ChatTarget.PHONE
     _uiState.update { state ->
+      val dropPhoto = state.pendingAttachment is PendingAttachment.Photo &&
+        !VisionCapabilityHelper.supportsVision(targetSpec)
+      val nextAttachment = if (dropPhoto) null else state.pendingAttachment
+      val dropPhotoNote = if (dropPhoto) {
+        "Фото снято: ${targetSpec.displayName} не поддерживает изображения."
+      } else {
+        null
+      }
       state.copy(
         modeModelAssignments = updatedAssignments,
         modelSpec = targetSpec,
         localModelsById = allLocal,
         localModel = targetLocal,
+        pendingAttachment = nextAttachment,
         availableStorageBytes = activeModelManager(targetSpec.id).getAvailableStorageBytes(),
         selectedBackend = resolvedBackend,
         allowedBackends = allowed,
@@ -677,6 +799,7 @@ class BenchmarkViewModel(
         missingModelNoticeSpec = if (isModelMissing) targetSpec else null,
         lastErrorText = null,
         transientMessage = when {
+          dropPhotoNote != null -> dropPhotoNote
           switchedFromGpu && isModelMissing ->
             "${BackendPolicy.switchedFromGpuMessage(targetSpec, targetLocal)} Модель не скачана."
           switchedFromGpu ->
@@ -1225,7 +1348,11 @@ class BenchmarkViewModel(
       }
 
       try {
-        val loadDurationMs = llmEngine.load(modelPath = modelPath, backend = effectiveBackend)
+        val loadDurationMs = llmEngine.load(
+          modelPath = modelPath,
+          backend = effectiveBackend,
+          enableVision = VisionCapabilityHelper.supportsVision(targetSpec),
+        )
         val actualBackendLabel = llmEngine.activeBackend?.label ?: effectiveBackend.label
         _uiState.update { state ->
           state.copy(
@@ -2244,37 +2371,44 @@ class BenchmarkViewModel(
 
   fun sendPrompt() {
     val userPrompt = _uiState.value.promptText.trim()
-    if (userPrompt.isEmpty()) {
+    val pendingAttachment = if (_uiState.value.chatTarget == ChatTarget.PHONE) {
+      _uiState.value.pendingAttachment
+    } else {
+      null
+    }
+    if (userPrompt.isEmpty() && pendingAttachment == null) {
       _uiState.update { it.copy(transientMessage = "Введите текст запроса.") }
       return
     }
-    // Zero-Trust instant whitelist commands bypass both phone LLM and PC Agent.
-    val parsedQuick = VoiceCommandInterceptor.parse(userPrompt)
-    if (parsedQuick != null && parsedQuick !is InterceptedVoiceCommand.Stop) {
-      val qId = historySeq.incrementAndGet()
-      pendingQuickTurnId = qId
-      _uiState.update { state ->
-        state.copy(
-          sessionHistory = SessionChatHistory.appendTurn(
-            history = state.sessionHistory,
-            id = qId,
-            prompt = userPrompt,
-            source = ChatMessageSource.PHONE,
-            badge = "БЫСТРОЕ ДЕЙСТВИЕ",
-            isStreaming = true,
-            timestampMs = System.currentTimeMillis(),
-          ),
-        )
+    // Zero-Trust instant whitelist commands bypass both phone LLM and PC Agent (text-only).
+    if (pendingAttachment == null) {
+      val parsedQuick = VoiceCommandInterceptor.parse(userPrompt)
+      if (parsedQuick != null && parsedQuick !is InterceptedVoiceCommand.Stop) {
+        val qId = historySeq.incrementAndGet()
+        pendingQuickTurnId = qId
+        _uiState.update { state ->
+          state.copy(
+            sessionHistory = SessionChatHistory.appendTurn(
+              history = state.sessionHistory,
+              id = qId,
+              prompt = userPrompt,
+              source = ChatMessageSource.PHONE,
+              badge = "БЫСТРОЕ ДЕЙСТВИЕ",
+              isStreaming = true,
+              timestampMs = System.currentTimeMillis(),
+            ),
+          )
+        }
       }
-    }
-    if (tryHandleQuickCommand(userPrompt)) {
-      _uiState.update { state ->
-        state.copy(
-          promptText = "",
-          lastSentPrompt = userPrompt,
-        )
+      if (tryHandleQuickCommand(userPrompt)) {
+        _uiState.update { state ->
+          state.copy(
+            promptText = "",
+            lastSentPrompt = userPrompt,
+          )
+        }
+        return
       }
-      return
     }
     pendingQuickTurnId = null
     if (_uiState.value.isGenerating) {
@@ -2308,9 +2442,22 @@ class BenchmarkViewModel(
     val prevLastContextCompressed = _uiState.value.lastContextCompressed
     needsHistoryReplay = false
 
+    // Attachments are NEVER copied into memory.db, chat_history.db, or disk — only display labels are shown.
+    val historyDisplayPrompt = when (pendingAttachment) {
+      is PendingAttachment.TextFile -> pendingAttachment.formatForHistoryDisplay(userPrompt)
+      is PendingAttachment.Photo -> pendingAttachment.formatForHistoryDisplay(userPrompt)
+      null -> userPrompt
+    }
+    val effectiveUserPromptForModel = when (pendingAttachment) {
+      is PendingAttachment.TextFile -> pendingAttachment.formatForModelPrompt(userPrompt)
+      is PendingAttachment.Photo -> userPrompt.ifBlank { "Опиши это изображение." }
+      null -> userPrompt
+    }
+    val attachedImageBytes = (pendingAttachment as? PendingAttachment.Photo)?.jpegBytes
+
     val appendedTurn = ChatSessionTurn(
       id = turnId,
-      prompt = userPrompt,
+      prompt = historyDisplayPrompt,
       source = ChatMessageSource.PHONE,
       badge = activeMode.label,
       isStreaming = true,
@@ -2320,7 +2467,8 @@ class BenchmarkViewModel(
       withCtxUsage(
         it.copy(
           promptText = "",
-          lastSentPrompt = userPrompt,
+          pendingAttachment = null,
+          lastSentPrompt = historyDisplayPrompt,
           lastResponseFromQuickAction = false,
           lastResponseBadge = null,
           sessionHistory = it.sessionHistory + appendedTurn,
@@ -2337,7 +2485,7 @@ class BenchmarkViewModel(
     )
     val modelContextLimit = currentModelContextLimit(activeSpec)
     generationJob = viewModelScope.launch {
-      val (ragPrompt, ragCount) = if (useRag) {
+      val (ragPrompt, ragCount) = if (useRag && userPrompt.isNotBlank()) {
         withContext(Dispatchers.IO) {
           if (includeReadme) {
             memoryDb.ensureReadmeUpToDate()
@@ -2349,7 +2497,7 @@ class BenchmarkViewModel(
             includeReadme = includeReadme,
           )
           if (hits.isEmpty()) {
-            userPrompt to 0
+            effectiveUserPromptForModel to 0
           } else {
             val assembled = buildString {
               appendLine("Контекст из локальной памяти (только проверенные записи):")
@@ -2357,13 +2505,13 @@ class BenchmarkViewModel(
                 appendLine("- [${entry.title}] ${entry.content.trim()}")
               }
               appendLine()
-              append(userPrompt)
+              append(effectiveUserPromptForModel)
             }
             assembled to hits.size
           }
         }
       } else {
-        userPrompt to 0
+        effectiveUserPromptForModel to 0
       }
 
       // Stage R5.1: Auto context compression at 75% (leaves UI history untouched; commits only on success).
@@ -2458,7 +2606,7 @@ class BenchmarkViewModel(
       }
 
       try {
-        llmEngine.generate(fullPrompt, generationConfig).collect { chunk ->
+        llmEngine.generate(fullPrompt, generationConfig, attachedImageBytes).collect { chunk ->
           val now = SystemClock.elapsedRealtime()
           if (firstTokenMs == null) {
             firstTokenMs = now - startMs

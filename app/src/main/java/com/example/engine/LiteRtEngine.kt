@@ -5,6 +5,7 @@ import android.os.SystemClock
 import com.example.model.ComputeBackend
 import com.example.model.GenerationConfig
 import com.google.ai.edge.litertlm.Backend
+import com.google.ai.edge.litertlm.Content
 import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
@@ -62,6 +63,13 @@ class LiteRtEngine(
     get() = generatingFlag.get()
 
   override suspend fun load(modelPath: String, backend: ComputeBackend): Long =
+    load(modelPath = modelPath, backend = backend, enableVision = false)
+
+  override suspend fun load(
+    modelPath: String,
+    backend: ComputeBackend,
+    enableVision: Boolean,
+  ): Long =
     withContext(Dispatchers.IO) {
       lifecycleMutex.withLock {
         val modelFile = File(modelPath)
@@ -83,6 +91,8 @@ class LiteRtEngine(
         val config = EngineConfig(
           modelPath = modelPath,
           backend = nativeBackend,
+          visionBackend = if (enableVision) nativeBackend else null,
+          maxNumImages = if (enableVision) 1 else null,
           cacheDir = context.cacheDir.path,
         )
 
@@ -124,6 +134,16 @@ class LiteRtEngine(
   override fun generate(
     prompt: String,
     generationConfig: GenerationConfig,
+  ): Flow<String> = generate(
+    prompt = prompt,
+    generationConfig = generationConfig,
+    imageBytes = null,
+  )
+
+  override fun generate(
+    prompt: String,
+    generationConfig: GenerationConfig,
+    imageBytes: ByteArray?,
   ): Flow<String> = flow {
     val activeEngine = lifecycleMutex.withLock {
       val current = engine
@@ -148,11 +168,25 @@ class LiteRtEngine(
 
     try {
       val activeConversation = ensureConversation(activeEngine, generationConfig)
-      activeConversation.sendMessageAsync(
-        text = prompt,
-        maxOutputToken = generationConfig.maxOutputToken,
-        thinkingConfig = thinkingConfig,
-      ).collect { message ->
+      val responseFlow = if (imageBytes != null && imageBytes.isNotEmpty()) {
+        // Gemma 4 LiteRT-LM expects image content before text content.
+        val multimodalContents = Contents.of(
+          Content.ImageBytes(imageBytes),
+          Content.Text(prompt),
+        )
+        activeConversation.sendMessageAsync(
+          contents = multimodalContents,
+          maxOutputToken = generationConfig.maxOutputToken,
+          thinkingConfig = thinkingConfig,
+        )
+      } else {
+        activeConversation.sendMessageAsync(
+          text = prompt,
+          maxOutputToken = generationConfig.maxOutputToken,
+          thinkingConfig = thinkingConfig,
+        )
+      }
+      responseFlow.collect { message ->
         if (cancelRequested.get()) {
           throw CancellationException("Генерация остановлена пользователем.")
         }

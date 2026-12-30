@@ -9,6 +9,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -57,6 +58,7 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Bookmarks
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Check
@@ -64,6 +66,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DesktopWindows
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Settings
@@ -128,6 +131,7 @@ import com.example.model.BatteryTempHelper
 import com.example.model.ChatMode
 import com.example.model.ChatTarget
 import com.example.model.EngineState
+import com.example.model.PendingAttachment
 import com.example.model.SttEngine
 import com.example.ui.BenchmarkUiState
 import com.example.ui.BenchmarkViewModel
@@ -302,6 +306,19 @@ fun MainOrbScreen(
         if (granted) startSelectedStt() else viewModel.notifyMessage(micDeniedMsg)
     }
 
+    // Zero-permission Photo Picker (Android Photo Picker / system fallback) and SAF OpenDocument
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri != null) viewModel.attachPhoto(uri)
+    }
+
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) viewModel.attachTextFile(uri)
+    }
+
     val onMicClick: () -> Unit = {
         if (uiState.sttState.isListening) {
             stopMicImmediate(false)
@@ -407,35 +424,62 @@ fun MainOrbScreen(
         closeSheet()
     }
 
-    val isQuickCommand = remember(uiState.promptText) {
-        VoiceCommandInterceptor.parse(uiState.promptText) != null
+    val isQuickCommand = remember(uiState.promptText, uiState.pendingAttachment) {
+        uiState.pendingAttachment == null && VoiceCommandInterceptor.parse(uiState.promptText) != null
     }
     val canSend = !uiState.isGenerating &&
         (uiState.chatTarget == ChatTarget.PC || uiState.isEngineLoaded || isQuickCommand)
+    val hasPendingAttachment = uiState.chatTarget == ChatTarget.PHONE && uiState.pendingAttachment != null
 
     val sharedBottomCapsule: @Composable () -> Unit = {
-        BottomCapsuleBar(
-            promptText = uiState.promptText,
-            activeMode = uiState.activeMode,
-            isListening = uiState.sttState.isListening,
-            isGenerating = uiState.isGenerating,
-            isSpeaking = uiState.ttsState.isSpeaking,
-            ttsEnabled = uiState.ttsState.enabled,
-            canSend = canSend,
-            showPlusMenu = showPlusMenu,
-            onTogglePlusMenu = { showPlusMenu = !showPlusMenu },
-            onDismissPlusMenu = { showPlusMenu = false },
-            onSelectMode = viewModel::selectChatMode,
-            onOpenMemory = onOpenMemory,
-            onPromptChange = viewModel::updatePrompt,
-            onToggleTts = { viewModel.setTtsEnabled(!uiState.ttsState.enabled) },
-            onMicClick = onMicClick,
-            onSend = viewModel::sendPrompt,
-            onStop = {
-                stopMicImmediate(true)
-                viewModel.stopGeneration()
-            },
-        )
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            val attachment = uiState.pendingAttachment
+            if (uiState.chatTarget == ChatTarget.PHONE && attachment != null) {
+                PendingAttachmentChip(
+                    attachment = attachment,
+                    onRemove = viewModel::clearPendingAttachment,
+                )
+            }
+            BottomCapsuleBar(
+                promptText = uiState.promptText,
+                activeMode = uiState.activeMode,
+                chatTarget = uiState.chatTarget,
+                canAttachPhoto = uiState.canAttachPhoto,
+                photoUnavailableReason = uiState.photoUnavailableReason,
+                hasPendingAttachment = hasPendingAttachment,
+                isListening = uiState.sttState.isListening,
+                isGenerating = uiState.isGenerating,
+                isSpeaking = uiState.ttsState.isSpeaking,
+                ttsEnabled = uiState.ttsState.enabled,
+                canSend = canSend,
+                showPlusMenu = showPlusMenu,
+                onTogglePlusMenu = { showPlusMenu = !showPlusMenu },
+                onDismissPlusMenu = { showPlusMenu = false },
+                onSelectMode = viewModel::selectChatMode,
+                onOpenMemory = onOpenMemory,
+                onAttachPhoto = {
+                    photoPickerLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                    )
+                },
+                onAttachFile = {
+                    filePickerLauncher.launch(
+                        arrayOf("text/*", "application/json", "application/xml", "*/*"),
+                    )
+                },
+                onPromptChange = viewModel::updatePrompt,
+                onToggleTts = { viewModel.setTtsEnabled(!uiState.ttsState.enabled) },
+                onMicClick = onMicClick,
+                onSend = viewModel::sendPrompt,
+                onStop = {
+                    stopMicImmediate(true)
+                    viewModel.stopGeneration()
+                },
+            )
+        }
     }
 
     val density = LocalDensity.current
@@ -1102,9 +1146,82 @@ private fun MinimalResponseCard(
 }
 
 @Composable
+private fun PendingAttachmentChip(
+    attachment: PendingAttachment,
+    onRemove: () -> Unit,
+) {
+    val isPhoto = attachment is PendingAttachment.Photo
+    val isTruncated = (attachment as? PendingAttachment.TextFile)?.truncated == true
+    val subtitle = when (attachment) {
+        is PendingAttachment.TextFile -> if (attachment.truncated) {
+            "обрезано: ${attachment.content.length}/${attachment.originalLength} симв."
+        } else {
+            "${attachment.content.length} симв. • только для запроса"
+        }
+        is PendingAttachment.Photo -> "${attachment.width}×${attachment.height} • только для запроса"
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(ObsidianSurface90)
+            .border(
+                width = 0.8.dp,
+                color = if (isTruncated) AmberWarmup.copy(alpha = 0.65f) else TitaniumBorder,
+                shape = RoundedCornerShape(14.dp),
+            )
+            .padding(start = 12.dp, end = 2.dp, top = 2.dp, bottom = 2.dp)
+            .testTag("pending_attachment_chip"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(
+            imageVector = if (isPhoto) Icons.Rounded.Image else Icons.Rounded.AttachFile,
+            contentDescription = if (isPhoto) "Прикреплённое фото" else "Прикреплённый файл",
+            tint = if (isTruncated) AmberWarmup else BioluminescentCyan,
+            modifier = Modifier.size(18.dp),
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = attachment.displayName,
+                style = MaterialTheme.typography.bodySmall,
+                color = TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.testTag("pending_attachment_name"),
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                color = if (isTruncated) AmberWarmup else TextMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        IconButton(
+            onClick = onRemove,
+            modifier = Modifier.testTag("attachment_remove_button"),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "Удалить вложение",
+                tint = TextSecondary,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
+
+@Composable
 private fun BottomCapsuleBar(
     promptText: String,
     activeMode: ChatMode,
+    chatTarget: ChatTarget,
+    canAttachPhoto: Boolean,
+    photoUnavailableReason: String?,
+    hasPendingAttachment: Boolean,
     isListening: Boolean,
     isGenerating: Boolean,
     isSpeaking: Boolean,
@@ -1115,6 +1232,8 @@ private fun BottomCapsuleBar(
     onDismissPlusMenu: () -> Unit,
     onSelectMode: (ChatMode) -> Unit,
     onOpenMemory: () -> Unit,
+    onAttachPhoto: () -> Unit,
+    onAttachFile: () -> Unit,
     onPromptChange: (String) -> Unit,
     onToggleTts: () -> Unit,
     onMicClick: () -> Unit,
@@ -1123,7 +1242,7 @@ private fun BottomCapsuleBar(
 ) {
     val actionMode = when {
         isGenerating || isSpeaking || isListening -> CapsuleActionMode.STOP
-        promptText.isNotBlank() -> CapsuleActionMode.SEND
+        promptText.isNotBlank() || hasPendingAttachment -> CapsuleActionMode.SEND
         else -> CapsuleActionMode.MIC
     }
 
@@ -1240,6 +1359,77 @@ private fun BottomCapsuleBar(
                     },
                     modifier = Modifier.testTag("plus_open_memory"),
                 )
+                HorizontalDivider(color = TitaniumBorder)
+                if (chatTarget == ChatTarget.PC) {
+                    Text(
+                        text = "Вложения недоступны в режиме ПК.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted,
+                        modifier = Modifier
+                            .widthIn(max = 240.dp)
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                            .testTag("plus_attachments_pc_unavailable"),
+                    )
+                } else {
+                    if (canAttachPhoto) {
+                        DropdownMenuItem(
+                            enabled = !isGenerating,
+                            text = {
+                                Text(
+                                    text = "Фото",
+                                    color = if (isGenerating) TextMuted else TextPrimary,
+                                    maxLines = 1,
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Image,
+                                    contentDescription = null,
+                                    tint = if (isGenerating) TextMuted else BioluminescentCyan,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                            onClick = {
+                                onDismissPlusMenu()
+                                onAttachPhoto()
+                            },
+                            modifier = Modifier.testTag("plus_attach_photo"),
+                        )
+                    } else if (!photoUnavailableReason.isNullOrBlank()) {
+                        Text(
+                            text = photoUnavailableReason,
+                            style = MaterialTheme.typography.labelSmall.copy(lineHeight = 14.sp),
+                            color = TextMuted,
+                            modifier = Modifier
+                                .widthIn(max = 248.dp)
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                .testTag("plus_photo_unavailable_reason"),
+                        )
+                    }
+                    DropdownMenuItem(
+                        enabled = !isGenerating,
+                        text = {
+                            Text(
+                                text = "Файл",
+                                color = if (isGenerating) TextMuted else TextPrimary,
+                                maxLines = 1,
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.AttachFile,
+                                contentDescription = null,
+                                tint = if (isGenerating) TextMuted else BioluminescentCyan,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        },
+                        onClick = {
+                            onDismissPlusMenu()
+                            onAttachFile()
+                        },
+                        modifier = Modifier.testTag("plus_attach_file"),
+                    )
+                }
             }
         }
 
@@ -1272,7 +1462,7 @@ private fun BottomCapsuleBar(
                 maxLines = 4,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                 keyboardActions = KeyboardActions(
-                    onSend = { if (canSend && promptText.isNotBlank()) onSend() },
+                    onSend = { if (canSend && (promptText.isNotBlank() || hasPendingAttachment)) onSend() },
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
