@@ -58,7 +58,14 @@ import com.example.model.ModelSpec
 import com.example.model.ModelTransferState
 import com.example.model.ModelsFolderState
 import com.example.model.ModelVerificationStatus
+import com.example.model.BatteryStatusSnapshot
 import com.example.model.PcAgentUiState
+import com.example.model.ProactiveAlert
+import com.example.model.ProactiveMonitor
+import com.example.model.ProactiveRulesEngine
+import com.example.model.ProactiveSettings
+import com.example.model.ProactiveTriggerType
+import com.example.model.ReturnSummaryContext
 import com.example.model.SessionChatHistory
 import com.example.model.SttEngine
 import com.example.nativebridge.VoskSttEngine
@@ -113,6 +120,7 @@ data class BenchmarkUiState(
   val agentsMdStatusMessage: String? = null,
   val autoCompressEnabled: Boolean = true,
   val lastContextCompressed: Boolean = false,
+  val proactiveSettings: ProactiveSettings = ProactiveSettings(),
   val missingModelNoticeSpec: ModelSpec? = null,
   val ttsState: TtsUiState = TtsUiState(),
   val showOnlineTtsConsentDialog: Boolean = false,
@@ -174,6 +182,14 @@ class BenchmarkViewModel(
   private var activeCompressedSummary: String = ""
   @Volatile
   private var activeCompressedMessageCount: Int = 0
+  @Volatile
+  private var isAppInForeground: Boolean = false
+  private val lastProactiveAlertAt = mutableMapOf<ProactiveTriggerType, Long>()
+  private val proactiveMonitor = ProactiveMonitor(
+    context = application.applicationContext,
+    scope = viewModelScope,
+    onSnapshot = { snapshot -> handleProactiveBatterySnapshot(snapshot) },
+  )
   private var pendingQuickTurnId: Long? = null
   private val sttPrefs = application.applicationContext.getSharedPreferences(STT_PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -252,6 +268,7 @@ class BenchmarkViewModel(
         runCatching { ModelsFolderScanner.getFolderDisplayName(application.applicationContext, Uri.parse(it)) }.getOrNull()
       },
       autoCompressEnabled = savedAutoCompressEnabled,
+      proactiveSettings = readInitialProactiveSettings(),
       activeChatId = newChatId(),
       ctxUsage = ChatContextBudgetHelper.estimateUsage(
         nCtx = DeviceRamHelper.autoContextSizeForModel(
@@ -327,6 +344,7 @@ class BenchmarkViewModel(
         runCatching { memoryDb.ensureReadmeUpToDate() }
       }
     }
+    loadProactiveCooldowns()
   }
 
   private fun resolveInitialBackend(
@@ -2844,7 +2862,180 @@ class BenchmarkViewModel(
     generationJob = null
   }
 
+  // ---- Stage R5.2: Foreground-only Proactive alerts ----
+
+  private fun readInitialProactiveSettings(): ProactiveSettings {
+    return ProactiveSettings(
+      enabled = modePrefs.getBoolean(KEY_PROACTIVE_ENABLED, false),
+      batteryTempEnabled = modePrefs.getBoolean(KEY_PROACTIVE_TEMP_ENABLED, true),
+      batteryLowEnabled = modePrefs.getBoolean(KEY_PROACTIVE_LOW_ENABLED, true),
+      batteryLowThresholdPercent = modePrefs.getInt(
+        KEY_PROACTIVE_LOW_PERCENT,
+        ProactiveRulesEngine.DEFAULT_LOW_BATTERY,
+      ),
+      batteryChargedEnabled = modePrefs.getBoolean(KEY_PROACTIVE_CHARGED_ENABLED, true),
+      batteryChargedThresholdPercent = modePrefs.getInt(
+        KEY_PROACTIVE_CHARGED_PERCENT,
+        ProactiveRulesEngine.DEFAULT_CHARGED_BATTERY,
+      ),
+      returnSummaryEnabled = modePrefs.getBoolean(KEY_PROACTIVE_RETURN_ENABLED, true),
+      returnBreakHours = modePrefs.getInt(
+        KEY_PROACTIVE_RETURN_HOURS,
+        ProactiveRulesEngine.DEFAULT_RETURN_HOURS,
+      ),
+      quietHoursStartHour = modePrefs.getInt(
+        KEY_PROACTIVE_QUIET_START_H,
+        ProactiveRulesEngine.DEFAULT_QUIET_START_HOUR,
+      ),
+      quietHoursStartMinute = modePrefs.getInt(KEY_PROACTIVE_QUIET_START_M, 0),
+      quietHoursEndHour = modePrefs.getInt(
+        KEY_PROACTIVE_QUIET_END_H,
+        ProactiveRulesEngine.DEFAULT_QUIET_END_HOUR,
+      ),
+      quietHoursEndMinute = modePrefs.getInt(KEY_PROACTIVE_QUIET_END_M, 0),
+    ).normalized()
+  }
+
+  private fun persistProactiveSettings(settings: ProactiveSettings) {
+    val s = settings.normalized()
+    modePrefs.edit()
+      .putBoolean(KEY_PROACTIVE_ENABLED, s.enabled)
+      .putBoolean(KEY_PROACTIVE_TEMP_ENABLED, s.batteryTempEnabled)
+      .putBoolean(KEY_PROACTIVE_LOW_ENABLED, s.batteryLowEnabled)
+      .putInt(KEY_PROACTIVE_LOW_PERCENT, s.batteryLowThresholdPercent)
+      .putBoolean(KEY_PROACTIVE_CHARGED_ENABLED, s.batteryChargedEnabled)
+      .putInt(KEY_PROACTIVE_CHARGED_PERCENT, s.batteryChargedThresholdPercent)
+      .putBoolean(KEY_PROACTIVE_RETURN_ENABLED, s.returnSummaryEnabled)
+      .putInt(KEY_PROACTIVE_RETURN_HOURS, s.returnBreakHours)
+      .putInt(KEY_PROACTIVE_QUIET_START_H, s.quietHoursStartHour)
+      .putInt(KEY_PROACTIVE_QUIET_START_M, s.quietHoursStartMinute)
+      .putInt(KEY_PROACTIVE_QUIET_END_H, s.quietHoursEndHour)
+      .putInt(KEY_PROACTIVE_QUIET_END_M, s.quietHoursEndMinute)
+      .apply()
+  }
+
+  private fun loadProactiveCooldowns() {
+    ProactiveTriggerType.entries.forEach { type ->
+      val saved = modePrefs.getLong(KEY_PROACTIVE_COOLDOWN_PREFIX + type.name, 0L)
+      if (saved > 0L) {
+        lastProactiveAlertAt[type] = saved
+      }
+    }
+  }
+
+  fun updateProactiveSettings(nextSettings: ProactiveSettings) {
+    val normalized = nextSettings.normalized()
+    persistProactiveSettings(normalized)
+    _uiState.update { it.copy(proactiveSettings = normalized) }
+    if (!normalized.enabled) {
+      // Master switch OFF: immediately stop all timers, receivers, and monitoring.
+      proactiveMonitor.stop()
+      return
+    }
+    if (isAppInForeground) {
+      proactiveMonitor.start()
+      val snap = ProactiveMonitor.readCurrentBatterySnapshot(getApplication())
+      handleProactiveBatterySnapshot(snap)
+    }
+  }
+
+  fun onAppForegroundChanged(inForeground: Boolean, nowMs: Long = System.currentTimeMillis()) {
+    isAppInForeground = inForeground
+    if (!inForeground) {
+      modePrefs.edit().putLong(KEY_LAST_APP_ACTIVE_MS, nowMs).apply()
+      proactiveMonitor.stop()
+      return
+    }
+    val prevActiveMs = modePrefs.getLong(KEY_LAST_APP_ACTIVE_MS, 0L)
+    val settings = _uiState.value.proactiveSettings
+    if (!settings.enabled) {
+      proactiveMonitor.stop()
+      modePrefs.edit().putLong(KEY_LAST_APP_ACTIVE_MS, nowMs).apply()
+      return
+    }
+    proactiveMonitor.start()
+    if (settings.returnSummaryEnabled && prevActiveMs > 0L) {
+      viewModelScope.launch {
+        val batterySnap = ProactiveMonitor.readCurrentBatterySnapshot(getApplication())
+        val (newNotes, lastTitle) = withContext(Dispatchers.IO) {
+          val notes = runCatching {
+            memoryDb.getUserEntries(includeStaging = false).count { it.timestamp > prevActiveMs }
+          }.getOrDefault(0)
+          val title = runCatching {
+            chatHistoryDb.listChats().firstOrNull()?.title
+          }.getOrNull()
+          notes to title
+        }
+        val alert = ProactiveRulesEngine.evaluateReturnSummary(
+          settings = _uiState.value.proactiveSettings,
+          lastActiveAtMs = prevActiveMs,
+          nowMs = nowMs,
+          summary = ReturnSummaryContext(
+            batteryPercent = batterySnap.levelPercent,
+            newNotesCount = newNotes,
+            lastChatTitle = lastTitle,
+          ),
+          lastEmittedByType = lastProactiveAlertAt,
+          isBusy = isProactiveChannelBusy(),
+          inQuietHours = ProactiveRulesEngine.isQuietHours(_uiState.value.proactiveSettings, nowMs),
+        )
+        if (alert != null) {
+          emitProactiveAlert(alert)
+        }
+        modePrefs.edit().putLong(KEY_LAST_APP_ACTIVE_MS, nowMs).apply()
+      }
+    } else {
+      modePrefs.edit().putLong(KEY_LAST_APP_ACTIVE_MS, nowMs).apply()
+    }
+  }
+
+  private fun isProactiveChannelBusy(): Boolean {
+    val state = _uiState.value
+    return state.isGenerating || state.sttState.isListening || state.ttsState.isSpeaking
+  }
+
+  private fun handleProactiveBatterySnapshot(
+    snapshot: BatteryStatusSnapshot,
+    nowMs: Long = System.currentTimeMillis(),
+  ) {
+    val settings = _uiState.value.proactiveSettings
+    if (!settings.enabled || !isAppInForeground) return
+    val alerts = ProactiveRulesEngine.evaluateBatteryTriggers(
+      settings = settings,
+      snapshot = snapshot,
+      lastEmittedByType = lastProactiveAlertAt,
+      nowMs = nowMs,
+      isBusy = isProactiveChannelBusy(),
+      inQuietHours = ProactiveRulesEngine.isQuietHours(settings, nowMs),
+    )
+    alerts.firstOrNull()?.let { emitProactiveAlert(it) }
+  }
+
+  private fun emitProactiveAlert(alert: ProactiveAlert) {
+    if (!_uiState.value.proactiveSettings.enabled) return
+    if (isProactiveChannelBusy()) return
+    if (ProactiveRulesEngine.isQuietHours(_uiState.value.proactiveSettings, alert.timestampMs)) return
+    lastProactiveAlertAt[alert.type] = alert.timestampMs
+    modePrefs.edit()
+      .putLong(KEY_PROACTIVE_COOLDOWN_PREFIX + alert.type.name, alert.timestampMs)
+      .apply()
+    _uiState.update { it.copy(transientMessage = alert.message) }
+    val tts = ttsManager.state.value
+    if (tts.enabled && tts.isRussianReady && !tts.isSpeaking) {
+      ttsManager.startQueue(requestStartMs = alert.timestampMs)
+      ttsManager.enqueueSentence(alert.message)
+      ttsManager.finishQueue()
+    }
+  }
+
+  internal fun evaluateProactiveBatteryForTest(snapshot: BatteryStatusSnapshot, nowMs: Long) {
+    handleProactiveBatterySnapshot(snapshot = snapshot, nowMs = nowMs)
+  }
+
+  internal fun isProactiveMonitoringActiveForTest(): Boolean = proactiveMonitor.isActive
+
   override fun onCleared() {
+    proactiveMonitor.stop()
     transferJob?.cancel()
     engineLoadJob?.cancel()
     voskDownloadJob?.cancel()
@@ -2876,6 +3067,20 @@ class BenchmarkViewModel(
     private const val KEY_AGENTS_FOLDER_URI = "agents_md_folder_uri"
     private const val KEY_README_INDEXING_ENABLED = "readme_indexing_enabled"
     private const val KEY_AUTO_COMPRESS_75 = "auto_compress_75_enabled"
+    private const val KEY_PROACTIVE_ENABLED = "proactive_enabled"
+    private const val KEY_PROACTIVE_TEMP_ENABLED = "proactive_temp_enabled"
+    private const val KEY_PROACTIVE_LOW_ENABLED = "proactive_low_enabled"
+    private const val KEY_PROACTIVE_LOW_PERCENT = "proactive_low_percent"
+    private const val KEY_PROACTIVE_CHARGED_ENABLED = "proactive_charged_enabled"
+    private const val KEY_PROACTIVE_CHARGED_PERCENT = "proactive_charged_percent"
+    private const val KEY_PROACTIVE_RETURN_ENABLED = "proactive_return_enabled"
+    private const val KEY_PROACTIVE_RETURN_HOURS = "proactive_return_hours"
+    private const val KEY_PROACTIVE_QUIET_START_H = "proactive_quiet_start_hour"
+    private const val KEY_PROACTIVE_QUIET_START_M = "proactive_quiet_start_minute"
+    private const val KEY_PROACTIVE_QUIET_END_H = "proactive_quiet_end_hour"
+    private const val KEY_PROACTIVE_QUIET_END_M = "proactive_quiet_end_minute"
+    private const val KEY_PROACTIVE_COOLDOWN_PREFIX = "proactive_cooldown_"
+    private const val KEY_LAST_APP_ACTIVE_MS = "last_app_active_ms"
     private const val STT_PREFS_NAME = "sovereign_shell_s_stt_prefs"
     private const val KEY_STT_ENGINE = "stt_engine"
     private const val KEY_VOSK_SHA256 = "vosk_verified_sha256"

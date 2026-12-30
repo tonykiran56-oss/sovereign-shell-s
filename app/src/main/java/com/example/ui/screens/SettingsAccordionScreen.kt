@@ -80,6 +80,7 @@ import com.example.ui.components.MetricsSectionCard
 import com.example.ui.components.ModelSectionCard
 import com.example.ui.components.ModelsFolderCard
 import com.example.ui.components.PcAgentSectionCard
+import com.example.ui.components.ProactiveSettingsCard
 import com.example.ui.components.PromptSettingsSectionBody
 import com.example.ui.components.SttSectionCard
 import com.example.ui.components.TtsSectionCard
@@ -214,12 +215,17 @@ fun SettingsAccordionScreen(
 
     val modelInstalled = !uiState.localModel.absolutePath.isNullOrBlank()
     val modelSubtitle = "${uiState.modelSpec.displayName} · ${if (modelInstalled) "скачана" else "не скачана"}"
-    val engineSubtitle = when (val st = uiState.engineState) {
+    val engineBaseSubtitle = when (val st = uiState.engineState) {
         EngineState.Unloaded -> "${uiState.selectedBackend.label} · выгружен"
         is EngineState.Loading -> "${st.backend.label} · загрузка…"
         is EngineState.Ready -> "${st.backend.label} · готов"
         is EngineState.Generating -> "${st.backend.label} · генерация"
         is EngineState.Error -> "${st.backend.label} · ошибка"
+    }
+    val engineSubtitle = if (uiState.proactiveSettings.enabled) {
+        "$engineBaseSubtitle · Про-актив вкл."
+    } else {
+        engineBaseSubtitle
     }
     val promptSubtitle = buildString {
         if (uiState.systemPrompt.isBlank()) {
@@ -343,6 +349,10 @@ fun SettingsAccordionScreen(
                                         benchmarkViewModel.buildDiagnosticReport(),
                                     )
                                 },
+                            )
+                            ProactiveSettingsCard(
+                                settings = uiState.proactiveSettings,
+                                onUpdateSettings = benchmarkViewModel::updateProactiveSettings,
                             )
                         }
 

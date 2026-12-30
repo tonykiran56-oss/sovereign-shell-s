@@ -31,6 +31,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,6 +42,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.BenchmarkViewModel
@@ -74,8 +78,27 @@ class MainActivity : ComponentActivity() {
         val memoryViewModel: MemoryViewModel = viewModel()
         val memoryUiState by memoryViewModel.uiState.collectAsStateWithLifecycle()
         val memorySnackbarHostState = remember { SnackbarHostState() }
+        val lifecycleOwner = LocalLifecycleOwner.current
         var destination by rememberSaveable { mutableStateOf(RootDestination.ORB) }
         var settingsInitialSection by rememberSaveable { mutableStateOf(SettingsSection.MODEL) }
+
+        DisposableEffect(lifecycleOwner, benchmarkViewModel) {
+          val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+              Lifecycle.Event.ON_START -> benchmarkViewModel.onAppForegroundChanged(true)
+              Lifecycle.Event.ON_STOP -> benchmarkViewModel.onAppForegroundChanged(false)
+              else -> Unit
+            }
+          }
+          lifecycleOwner.lifecycle.addObserver(observer)
+          if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            benchmarkViewModel.onAppForegroundChanged(true)
+          }
+          onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            benchmarkViewModel.onAppForegroundChanged(false)
+          }
+        }
 
         BackHandler(enabled = destination != RootDestination.ORB) {
           destination = when (destination) {

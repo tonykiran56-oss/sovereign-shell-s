@@ -632,6 +632,18 @@ fun AboutSettingsSectionBody(
                 InfoKeyValueRow(key = "Kotlin Coroutines (1.10.2)", value = "Apache-2.0")
                 InfoKeyValueRow(key = "OkHttp (4.10.0)", value = "Apache-2.0")
                 InfoKeyValueRow(key = "Vosk (офлайн STT, по запросу)", value = "Apache-2.0")
+                InfoKeyValueRow(key = "Inter", value = "SIL OFL 1.1")
+                InfoKeyValueRow(key = "JetBrains Mono", value = "SIL OFL 1.1")
+                InfoKeyValueRow(key = "Space Grotesk", value = "SIL OFL 1.1")
+                Text(
+                    text = "Sovereign Shell S: Apache-2.0",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 11.sp,
+                    ),
+                    color = EmeraldReady.copy(alpha = 0.90f),
+                    modifier = Modifier.padding(top = 2.dp),
+                )
             }
         }
 
