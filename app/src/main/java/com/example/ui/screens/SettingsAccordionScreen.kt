@@ -418,6 +418,11 @@ fun SettingsAccordionScreen(
                             onSyncMemory = memoryViewModel::onSyncMemory,
                             onReindexHelp = memoryViewModel::reindexDefaultHelp,
                             onOpenMemoryScreen = onOpenMemory,
+                            onDownloadEmbeddingModel = memoryViewModel::downloadEmbeddingModel,
+                            onCancelEmbeddingDownload = memoryViewModel::cancelEmbeddingDownload,
+                            onDeleteEmbeddingModel = memoryViewModel::deleteEmbeddingModel,
+                            onStartEmbeddingIndex = { memoryViewModel.startEmbeddingIndexing(forceRebuild = false) },
+                            onCancelEmbeddingIndex = memoryViewModel::cancelEmbeddingIndexing,
                         )
 
                         SettingsSection.NETWORK_PC -> PcAgentSectionCard(

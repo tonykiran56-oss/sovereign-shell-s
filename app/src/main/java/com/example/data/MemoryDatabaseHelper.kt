@@ -69,6 +69,7 @@ class MemoryDatabaseHelper(context: Context) :
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_facts_updated_at ON $TABLE_FACTS(updated_at DESC)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_facts_status_exp ON $TABLE_FACTS(status, expires_at)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_facts_gen_id ON $TABLE_FACTS(generation_id)")
+        ensureEmbeddingsTable(db)
         ensureFts5Index(db, rebuild = false)
     }
 
@@ -121,7 +122,30 @@ class MemoryDatabaseHelper(context: Context) :
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_facts_status_exp ON $TABLE_FACTS(status, expires_at)")
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_facts_gen_id ON $TABLE_FACTS(generation_id)")
         }
+        if (oldVersion < 4) {
+            ensureEmbeddingsTable(db)
+        }
         ensureFts5Index(db, rebuild = true)
+    }
+
+    private fun ensureEmbeddingsTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_FACT_EMBEDDINGS (
+                fact_id INTEGER PRIMARY KEY,
+                model_id TEXT NOT NULL,
+                model_version TEXT NOT NULL,
+                dims INTEGER NOT NULL,
+                content_hash TEXT NOT NULL,
+                vector BLOB NOT NULL,
+                updated_at INTEGER NOT NULL,
+                FOREIGN KEY(fact_id) REFERENCES $TABLE_FACTS(id) ON DELETE CASCADE
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_fact_emb_model ON $TABLE_FACT_EMBEDDINGS(model_id, model_version)"
+        )
     }
 
     private fun existingColumns(db: SQLiteDatabase, table: String): Set<String> {
@@ -430,32 +454,43 @@ class MemoryDatabaseHelper(context: Context) :
     }
 
     fun deleteBySource(source: String): Int {
-        return writableDatabase.delete(
+        val db = writableDatabase
+        val deleted = db.delete(
             TABLE_FACTS,
             "LOWER(source) = LOWER(?)",
             arrayOf(source.trim())
         )
+        if (deleted > 0) pruneOrphanedEmbeddingsLocked(db)
+        return deleted
     }
 
     fun deleteByRemoteId(id: String) {
-        writableDatabase.delete(TABLE_FACTS, "remote_id = ?", arrayOf(id))
+        val db = writableDatabase
+        val deleted = db.delete(TABLE_FACTS, "remote_id = ?", arrayOf(id))
+        if (deleted > 0) pruneOrphanedEmbeddingsLocked(db)
     }
 
     fun rollbackByGenerationId(genId: String): Int {
         if (genId.isBlank()) return 0
-        return writableDatabase.delete(
+        val db = writableDatabase
+        val deleted = db.delete(
             TABLE_FACTS,
             "generation_id = ? AND status = ?",
             arrayOf(genId, MemoryEntry.STATUS_STAGING)
         )
+        if (deleted > 0) pruneOrphanedEmbeddingsLocked(db)
+        return deleted
     }
 
     fun runGarbageCollection(now: Long = System.currentTimeMillis()): Int {
-        return writableDatabase.delete(
+        val db = writableDatabase
+        val deleted = db.delete(
             TABLE_FACTS,
             "expires_at > 0 AND expires_at < ?",
             arrayOf(now.toString())
         )
+        if (deleted > 0) pruneOrphanedEmbeddingsLocked(db)
+        return deleted
     }
 
     fun getStagingEntriesSince(sinceMs: Long, nowMs: Long = System.currentTimeMillis()): List<MemoryEntry> {
@@ -724,6 +759,377 @@ class MemoryDatabaseHelper(context: Context) :
         return results
     }
 
+    /**
+     * Hybrid RAG retrieval combining BM25 lexical ranking and cosine vector similarity via
+     * Reciprocal Rank Fusion (RRF).
+     *
+     * - Strictly excludes `staging` and expired entries.
+     * - Respects [includeReadme].
+     * - When [queryVector] is null/empty or no embeddings exist for `(modelId, modelVersion)`,
+     *   falls back identically to [searchRagContext] (BM25 / FTS5).
+     */
+    fun searchHybridRagContext(
+        query: String,
+        queryVector: FloatArray?,
+        modelId: String,
+        modelVersion: String,
+        maxUserFacts: Int = 5,
+        maxReadmeChunks: Int = 3,
+        includeReadme: Boolean = true,
+        rrfK: Int = VectorMath.DEFAULT_RRF_K,
+    ): List<MemoryEntry> {
+        if (queryVector == null || queryVector.isEmpty() || modelId.isBlank() || modelVersion.isBlank()) {
+            return searchRagContext(
+                query = query,
+                maxUserFacts = maxUserFacts,
+                maxReadmeChunks = maxReadmeChunks,
+                includeReadme = includeReadme,
+            )
+        }
+
+        val normalizedQuery = VectorMath.l2Normalize(queryVector)
+        val storedVectors = getVerifiedEmbeddings(
+            modelId = modelId,
+            modelVersion = modelVersion,
+            includeReadme = includeReadme,
+            expectedDims = normalizedQuery.size,
+        )
+        if (storedVectors.isEmpty()) {
+            return searchRagContext(
+                query = query,
+                maxUserFacts = maxUserFacts,
+                maxReadmeChunks = maxReadmeChunks,
+                includeReadme = includeReadme,
+            )
+        }
+
+        val poolLimit = 20
+        val bm25RagPool = searchBm25Bucket(
+            query = query,
+            ragOnly = true,
+            limit = if (maxReadmeChunks > 0) poolLimit else 0,
+            includeReadme = includeReadme,
+        )
+        val bm25UserPool = searchBm25Bucket(
+            query = query,
+            ragOnly = false,
+            limit = if (maxUserFacts > 0) poolLimit else 0,
+            includeReadme = includeReadme,
+        )
+
+        val vectorRagPool = if (maxReadmeChunks > 0) {
+            storedVectors
+                .filter { ReadmeRagIndexer.isRagSource(it.entry.source) }
+                .map { it.entry to VectorMath.dotNormalized(normalizedQuery, it.vector) }
+                .sortedWith(
+                    compareByDescending<Pair<MemoryEntry, Float>> { it.second }
+                        .thenByDescending { it.first.updatedAt }
+                )
+                .take(poolLimit)
+                .map { it.first }
+        } else {
+            emptyList()
+        }
+
+        val vectorUserPool = if (maxUserFacts > 0) {
+            storedVectors
+                .filterNot { ReadmeRagIndexer.isRagSource(it.entry.source) }
+                .map { it.entry to VectorMath.dotNormalized(normalizedQuery, it.vector) }
+                .sortedWith(
+                    compareByDescending<Pair<MemoryEntry, Float>> { it.second }
+                        .thenByDescending { it.first.updatedAt }
+                )
+                .take(poolLimit)
+                .map { it.first }
+        } else {
+            emptyList()
+        }
+
+        val topRag = VectorMath.fuseWithRrf(
+            bm25Ranked = bm25RagPool,
+            vectorRanked = vectorRagPool,
+            k = rrfK,
+            limit = maxReadmeChunks,
+        )
+        val topUser = VectorMath.fuseWithRrf(
+            bm25Ranked = bm25UserPool,
+            vectorRanked = vectorUserPool,
+            k = rrfK,
+            limit = maxUserFacts,
+        )
+        return (topRag + topUser).distinctBy { it.id }
+    }
+
+    /**
+     * Pure BM25/FTS5 candidate ranking without recent-fact padding (used inside RRF fusion so
+     * unrelated recent facts do not pollute reciprocal ranks).
+     */
+    fun searchBm25Bucket(
+        query: String,
+        ragOnly: Boolean,
+        limit: Int,
+        includeReadme: Boolean = true,
+    ): List<MemoryEntry> {
+        if (limit <= 0) return emptyList()
+        val ftsMatch = buildFts5MatchQuery(query)
+        val lowerQuery = query.lowercase(Locale.ROOT)
+        val broadRecall = BROAD_RECALL_HINTS.any { lowerQuery.contains(it) }
+
+        if (fts5Available && ftsMatch.isNotBlank() && !broadRecall) {
+            val ftsResult = runCatching {
+                queryFts5(
+                    matchQuery = ftsMatch,
+                    ragOnly = ragOnly,
+                    limit = limit,
+                    includeReadme = includeReadme,
+                )
+            }
+            if (ftsResult.isSuccess) {
+                return ftsResult.getOrThrow()
+            } else {
+                fts5Available = false
+            }
+        }
+
+        val verified = getAllEntries().filter {
+            it.status.equals(MemoryEntry.STATUS_VERIFIED, ignoreCase = true)
+        }
+        val bucket = if (ragOnly) {
+            verified.filter { entry ->
+                ReadmeRagIndexer.isRagSource(entry.source) &&
+                    (includeReadme || !entry.source.equals(ReadmeRagIndexer.README_SOURCE, ignoreCase = true))
+            }
+        } else {
+            verified.filterNot { ReadmeRagIndexer.isRagSource(it.source) }
+        }
+        return scoreEntries(bucket, query, limit = limit, fallbackRecentCount = 0)
+    }
+
+    data class StoredEmbedding(
+        val factId: Long,
+        val entry: MemoryEntry,
+        val modelId: String,
+        val modelVersion: String,
+        val vector: FloatArray,
+    )
+
+    data class EmbeddingStats(
+        val indexedCount: Int,
+        val totalVerifiedCount: Int,
+        val modelVersion: String,
+    ) {
+        val needsReindex: Boolean
+            get() = indexedCount < totalVerifiedCount
+    }
+
+    fun upsertEmbedding(
+        factId: Long,
+        modelId: String,
+        modelVersion: String,
+        contentHash: String,
+        vector: FloatArray,
+        updatedAt: Long = System.currentTimeMillis(),
+    ) {
+        if (factId <= 0L || vector.isEmpty()) return
+        val normalized = VectorMath.l2Normalize(vector)
+        val blob = VectorMath.floatArrayToBlob(normalized)
+        val values = ContentValues().apply {
+            put("fact_id", factId)
+            put("model_id", modelId)
+            put("model_version", modelVersion)
+            put("dims", normalized.size)
+            put("content_hash", contentHash)
+            put("vector", blob)
+            put("updated_at", updatedAt)
+        }
+        writableDatabase.insertWithOnConflict(
+            TABLE_FACT_EMBEDDINGS,
+            null,
+            values,
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
+    fun getVerifiedEmbeddings(
+        modelId: String,
+        modelVersion: String,
+        includeReadme: Boolean = true,
+        expectedDims: Int = 0,
+    ): List<StoredEmbedding> {
+        val now = System.currentTimeMillis()
+        val readmeClause = if (includeReadme) {
+            ""
+        } else {
+            "AND LOWER(f.source) != '${ReadmeRagIndexer.README_SOURCE}'"
+        }
+        val sql = """
+            SELECT f.remote_id, f.title, f.fact, f.source, f.timestamp, f.updated_at, f.id,
+                   COALESCE(f.status, 'verified'), COALESCE(f.confidence, 0.9),
+                   COALESCE(f.expires_at, 0), f.generation_id,
+                   e.model_id, e.model_version, e.dims, e.content_hash, e.vector
+            FROM $TABLE_FACT_EMBEDDINGS e
+            JOIN $TABLE_FACTS f ON f.id = e.fact_id
+            WHERE e.model_id = ? AND e.model_version = ?
+              AND LOWER(COALESCE(f.status, 'verified')) = 'verified'
+              AND (f.expires_at = 0 OR f.expires_at IS NULL OR f.expires_at >= ?)
+              $readmeClause
+        """.trimIndent()
+        val results = mutableListOf<StoredEmbedding>()
+        readableDatabase.rawQuery(sql, arrayOf(modelId, modelVersion, now.toString())).use { cursor ->
+            while (cursor.moveToNext()) {
+                val entry = readEntryFromCursor(cursor) ?: continue
+                val factId = cursor.getLong(6)
+                val storedHash = cursor.getString(14).orEmpty()
+                // Skip stale embeddings if the fact text changed since indexing.
+                if (storedHash != VectorMath.contentHash(entry.title, entry.content)) continue
+                val dims = cursor.getInt(13)
+                if (expectedDims > 0 && dims != expectedDims) continue
+                val blob = cursor.getBlob(15) ?: continue
+                val vec = VectorMath.blobToFloatArray(blob, expectedDims = dims)
+                if (vec.isEmpty()) continue
+                results.add(
+                    StoredEmbedding(
+                        factId = factId,
+                        entry = entry,
+                        modelId = cursor.getString(11).orEmpty(),
+                        modelVersion = cursor.getString(12).orEmpty(),
+                        vector = vec,
+                    )
+                )
+            }
+        }
+        return results
+    }
+
+    fun getVerifiedEntriesNeedingEmbedding(
+        modelId: String,
+        modelVersion: String,
+        includeReadme: Boolean = true,
+    ): List<Pair<Long, MemoryEntry>> {
+        val now = System.currentTimeMillis()
+        val readmeClause = if (includeReadme) {
+            ""
+        } else {
+            "AND LOWER(f.source) != '${ReadmeRagIndexer.README_SOURCE}'"
+        }
+        val sql = """
+            SELECT f.remote_id, f.title, f.fact, f.source, f.timestamp, f.updated_at, f.id,
+                   COALESCE(f.status, 'verified'), COALESCE(f.confidence, 0.9),
+                   COALESCE(f.expires_at, 0), f.generation_id,
+                   e.model_id, e.model_version, e.content_hash
+            FROM $TABLE_FACTS f
+            LEFT JOIN $TABLE_FACT_EMBEDDINGS e ON e.fact_id = f.id
+            WHERE LOWER(COALESCE(f.status, 'verified')) = 'verified'
+              AND (f.expires_at = 0 OR f.expires_at IS NULL OR f.expires_at >= ?)
+              $readmeClause
+            ORDER BY f.updated_at DESC
+        """.trimIndent()
+        val pending = mutableListOf<Pair<Long, MemoryEntry>>()
+        readableDatabase.rawQuery(sql, arrayOf(now.toString())).use { cursor ->
+            while (cursor.moveToNext()) {
+                val entry = readEntryFromCursor(cursor) ?: continue
+                val factId = cursor.getLong(6)
+                val storedModelId = if (cursor.isNull(11)) null else cursor.getString(11)
+                val storedVersion = if (cursor.isNull(12)) null else cursor.getString(12)
+                val storedHash = if (cursor.isNull(13)) null else cursor.getString(13)
+                val currentHash = VectorMath.contentHash(entry.title, entry.content)
+                val upToDate = storedModelId == modelId &&
+                    storedVersion == modelVersion &&
+                    storedHash == currentHash
+                if (!upToDate) {
+                    pending.add(factId to entry)
+                }
+            }
+        }
+        return pending
+    }
+
+    fun getEmbeddingStats(
+        modelId: String,
+        modelVersion: String,
+    ): EmbeddingStats {
+        val now = System.currentTimeMillis()
+        val totalVerified = readableDatabase.rawQuery(
+            """
+            SELECT COUNT(*) FROM $TABLE_FACTS
+            WHERE LOWER(COALESCE(status, 'verified')) = 'verified'
+              AND (expires_at = 0 OR expires_at IS NULL OR expires_at >= ?)
+            """.trimIndent(),
+            arrayOf(now.toString()),
+        ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+
+        var freshIndexed = 0
+        readableDatabase.rawQuery(
+            """
+            SELECT f.title, f.fact, e.content_hash
+            FROM $TABLE_FACT_EMBEDDINGS e
+            JOIN $TABLE_FACTS f ON f.id = e.fact_id
+            WHERE e.model_id = ? AND e.model_version = ?
+              AND LOWER(COALESCE(f.status, 'verified')) = 'verified'
+              AND (f.expires_at = 0 OR f.expires_at IS NULL OR f.expires_at >= ?)
+            """.trimIndent(),
+            arrayOf(modelId, modelVersion, now.toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val title = c.getString(0).orEmpty()
+                val fact = c.getString(1).orEmpty()
+                val storedHash = c.getString(2).orEmpty()
+                if (storedHash == VectorMath.contentHash(title, fact)) {
+                    freshIndexed++
+                }
+            }
+        }
+        return EmbeddingStats(
+            indexedCount = freshIndexed,
+            totalVerifiedCount = totalVerified,
+            modelVersion = modelVersion,
+        )
+    }
+
+    fun getStoredEmbeddingMetaForFact(remoteId: String): Pair<String, String>? {
+        readableDatabase.rawQuery(
+            """
+            SELECT e.model_id, e.model_version
+            FROM $TABLE_FACT_EMBEDDINGS e
+            JOIN $TABLE_FACTS f ON f.id = e.fact_id
+            WHERE f.remote_id = ?
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(remoteId),
+        ).use { c ->
+            return if (c.moveToFirst()) c.getString(0) to c.getString(1) else null
+        }
+    }
+
+    fun clearEmbeddingsForModel(modelId: String): Int {
+        return writableDatabase.delete(
+            TABLE_FACT_EMBEDDINGS,
+            "model_id = ?",
+            arrayOf(modelId),
+        )
+    }
+
+    fun pruneOrphanedEmbeddings(modelId: String, modelVersion: String): Int {
+        val db = writableDatabase
+        val orphans = pruneOrphanedEmbeddingsLocked(db)
+        val wrongVersion = db.delete(
+            TABLE_FACT_EMBEDDINGS,
+            "model_id = ? AND model_version != ?",
+            arrayOf(modelId, modelVersion),
+        )
+        return orphans + wrongVersion
+    }
+
+    private fun pruneOrphanedEmbeddingsLocked(db: SQLiteDatabase): Int {
+        return runCatching {
+            db.delete(
+                TABLE_FACT_EMBEDDINGS,
+                "fact_id NOT IN (SELECT id FROM $TABLE_FACTS WHERE LOWER(COALESCE(status, 'verified')) = 'verified')",
+                null,
+            )
+        }.getOrDefault(0)
+    }
+
     fun searchRelevantFacts(query: String, limit: Int = 8, includeReadme: Boolean = true): List<MemoryEntry> {
         return searchRagContext(
             query = query,
@@ -903,9 +1309,10 @@ class MemoryDatabaseHelper(context: Context) :
 
     companion object {
         const val DB_NAME = "memory.db"
-        private const val DB_VERSION = 3
+        const val DB_VERSION = 4
         private const val TABLE_FACTS = "facts"
         private const val TABLE_FACTS_FTS = "facts_fts"
+        private const val TABLE_FACT_EMBEDDINGS = "fact_embeddings"
         private const val TABLE_META = "memory_meta"
         private const val META_KEY_DIRTY = "dirty"
         private const val META_KEY_README_VERSION = "readme_version"

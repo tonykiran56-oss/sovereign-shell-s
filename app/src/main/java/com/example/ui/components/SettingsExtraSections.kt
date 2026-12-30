@@ -45,10 +45,17 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material3.LinearProgressIndicator
 import com.example.BuildConfig
+import com.example.engine.EmbeddingGemmaPrompts
+import com.example.model.ByteFormatter
 import com.example.model.ChatMode
 import com.example.model.ConflictResolutionMode
 import com.example.model.ModelSpec
+import com.example.model.ModelTransferState
 import com.example.data.AgentsMdLoader
 import com.example.ui.theme.AmberWarmup
 import com.example.ui.theme.BioluminescentCyan
@@ -334,6 +341,11 @@ fun MemorySettingsSectionBody(
     onSyncMemory: () -> Unit,
     onReindexHelp: () -> Unit,
     onOpenMemoryScreen: () -> Unit,
+    onDownloadEmbeddingModel: () -> Unit = {},
+    onCancelEmbeddingDownload: () -> Unit = {},
+    onDeleteEmbeddingModel: () -> Unit = {},
+    onStartEmbeddingIndex: () -> Unit = {},
+    onCancelEmbeddingIndex: () -> Unit = {},
 ) {
     val stagingCount = remember(memoryState.memoryEntries) {
         memoryState.memoryEntries.count { it.isStaging }
@@ -428,6 +440,16 @@ fun MemorySettingsSectionBody(
                 modifier = Modifier.testTag("settings_readme_indexing_toggle"),
             )
         }
+
+        // Stage 6.4: Hybrid RAG (EmbeddingGemma 2 Text 270M + BM25 RRF)
+        HybridRagEmbeddingCard(
+            memoryState = memoryState,
+            onDownloadModel = onDownloadEmbeddingModel,
+            onCancelDownload = onCancelEmbeddingDownload,
+            onDeleteModel = onDeleteEmbeddingModel,
+            onStartIndex = onStartEmbeddingIndex,
+            onCancelIndex = onCancelEmbeddingIndex,
+        )
 
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
@@ -615,6 +637,10 @@ fun AboutSettingsSectionBody(
                 catalog.forEach { spec ->
                     InfoKeyValueRow(key = spec.displayName, value = spec.license)
                 }
+                InfoKeyValueRow(
+                    key = EmbeddingGemmaPrompts.MODEL_SPEC.displayName,
+                    value = EmbeddingGemmaPrompts.MODEL_SPEC.license,
+                )
 
                 HorizontalDivider(
                     color = TitaniumBorder,
@@ -673,6 +699,245 @@ fun AboutSettingsSectionBody(
             style = MaterialTheme.typography.labelSmall,
             color = TextMuted,
         )
+    }
+}
+
+@Composable
+private fun HybridRagEmbeddingCard(
+    memoryState: MemoryUiState,
+    onDownloadModel: () -> Unit,
+    onCancelDownload: () -> Unit,
+    onDeleteModel: () -> Unit,
+    onStartIndex: () -> Unit,
+    onCancelIndex: () -> Unit,
+) {
+    val idxState = memoryState.embeddingIndexState
+    val transfer = memoryState.embeddingTransferState
+    val isDownloading = transfer is ModelTransferState.Downloading ||
+        transfer is ModelTransferState.Verifying ||
+        transfer is ModelTransferState.CheckingSpace
+    val modelReady = memoryState.embeddingModelDownloaded
+
+    Surface(
+        color = Color(0xFF070B11),
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(
+            1.dp,
+            if (modelReady && idxState.indexedCount > 0) BioluminescentCyan.copy(alpha = 0.45f) else TitaniumBorder,
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("hybrid_rag_card"),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Memory,
+                    contentDescription = null,
+                    tint = if (modelReady) BioluminescentCyan else TextSecondary,
+                    modifier = Modifier.size(18.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Гибридный RAG (RRF)",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextPrimary,
+                    )
+                    Text(
+                        text = "EmbeddingGemma 2 Text 270M • ~165 МБ • Apache-2.0",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            InfoKeyValueRow(
+                key = "Модель эмбеддингов",
+                value = when {
+                    isDownloading -> "загрузка..."
+                    modelReady -> ByteFormatter.formatBytes(memoryState.embeddingModelSizeBytes)
+                    else -> "не скачана"
+                },
+            )
+            InfoKeyValueRow(
+                key = "Векторы в memory.db",
+                value = "${idxState.indexedCount} / ${idxState.totalVerifiedCount}",
+            )
+            InfoKeyValueRow(
+                key = "Версия индекса",
+                value = idxState.modelVersion.ifBlank { EmbeddingGemmaPrompts.MODEL_VERSION },
+            )
+
+            if (transfer is ModelTransferState.Downloading) {
+                val ratio = if (transfer.totalBytes > 0L) {
+                    (transfer.downloadedBytes.toFloat() / transfer.totalBytes.toFloat()).coerceIn(0f, 1f)
+                } else {
+                    0f
+                }
+                LinearProgressIndicator(
+                    progress = { ratio },
+                    color = BioluminescentCyan,
+                    trackColor = ObsidianSurface,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                        .testTag("embedding_download_progress"),
+                )
+            } else if (transfer is ModelTransferState.Verifying) {
+                LinearProgressIndicator(
+                    progress = { transfer.progressFraction.coerceIn(0f, 1f) },
+                    color = EmeraldReady,
+                    trackColor = ObsidianSurface,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp)),
+                )
+            }
+
+            if (idxState.isRunning) {
+                LinearProgressIndicator(
+                    progress = { idxState.progress },
+                    color = BioluminescentCyan,
+                    trackColor = ObsidianSurface,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                        .testTag("embedding_index_progress"),
+                )
+            }
+
+            val statusText = when {
+                transfer is ModelTransferState.Error -> transfer.message
+                idxState.statusMessage != null -> idxState.statusMessage
+                !modelReady -> "Без модели работает прежний BM25. Staging исключён из поиска."
+                idxState.indexedCount == 0 -> "Нажмите «Индексировать», чтобы построить векторы проверенных записей."
+                else -> "Активно слияние BM25 + косинус (RRF). Staging исключён."
+            }
+            Text(
+                text = statusText,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (transfer is ModelTransferState.Error || idxState.lastError != null) AmberWarmup else TextSecondary,
+                modifier = Modifier.testTag("embedding_status_text"),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                when {
+                    isDownloading -> {
+                        OutlinedButton(
+                            onClick = onCancelDownload,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, AmberWarmup.copy(alpha = 0.6f)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("embedding_cancel_download_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = null,
+                                tint = AmberWarmup,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(text = "Отменить", color = AmberWarmup, maxLines = 1)
+                        }
+                    }
+                    !modelReady -> {
+                        OutlinedButton(
+                            onClick = onDownloadModel,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, BioluminescentCyan.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("embedding_download_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Download,
+                                contentDescription = null,
+                                tint = BioluminescentCyan,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(text = "Скачать (~165 МБ)", color = TextPrimary, maxLines = 1)
+                        }
+                    }
+                    else -> {
+                        if (idxState.isRunning) {
+                            OutlinedButton(
+                                onClick = onCancelIndex,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, AmberWarmup.copy(alpha = 0.6f)),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("embedding_cancel_index_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Close,
+                                    contentDescription = null,
+                                    tint = AmberWarmup,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(text = "Отменить", color = AmberWarmup, maxLines = 1)
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = onStartIndex,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, BioluminescentCyan.copy(alpha = 0.55f)),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("embedding_start_index_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Sync,
+                                    contentDescription = null,
+                                    tint = BioluminescentCyan,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(text = "Индексировать", color = TextPrimary, maxLines = 1)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onDeleteModel,
+                            enabled = !idxState.isRunning,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, TitaniumBorder),
+                            contentPadding = PaddingValues(horizontal = 12.dp),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("embedding_delete_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.DeleteOutline,
+                                contentDescription = "Удалить модель эмбеддингов",
+                                tint = TextSecondary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

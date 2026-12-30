@@ -35,6 +35,7 @@ import com.example.data.TransferEvent
 import com.example.engine.EngineLoadException
 import com.example.engine.LiteRtEngine
 import com.example.engine.LlmEngine
+import com.example.engine.SharedEmbeddingEngine
 import com.example.engine.ThinkTagFilter
 import com.example.model.AboutReportFormatter
 import com.example.model.BackendPolicy
@@ -2495,8 +2496,34 @@ class BenchmarkViewModel(
           if (includeReadme) {
             memoryDb.ensureReadmeUpToDate()
           }
-          val hits = memoryDb.searchRagContext(
+          val ctx = getApplication<Application>().applicationContext
+          val embeddingEngine = SharedEmbeddingEngine.get(ctx)
+          val embStats = memoryDb.getEmbeddingStats(
+            modelId = embeddingEngine.modelId,
+            modelVersion = embeddingEngine.modelVersion,
+          )
+          val queryVector = if (embStats.indexedCount > 0) {
+            runCatching {
+              if (!embeddingEngine.isInitialized) {
+                val installedPath = SharedEmbeddingEngine.getInstalledModelPath(ctx)
+                if (!installedPath.isNullOrBlank()) {
+                  embeddingEngine.load(installedPath)
+                }
+              }
+              if (embeddingEngine.isInitialized) {
+                embeddingEngine.embedQuery(userPrompt)
+              } else {
+                null
+              }
+            }.getOrNull()
+          } else {
+            null
+          }
+          val hits = memoryDb.searchHybridRagContext(
             query = userPrompt,
+            queryVector = queryVector,
+            modelId = embeddingEngine.modelId,
+            modelVersion = embeddingEngine.modelVersion,
             maxUserFacts = 3,
             maxReadmeChunks = if (includeReadme) 2 else 0,
             includeReadme = includeReadme,

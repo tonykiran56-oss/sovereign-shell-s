@@ -4,17 +4,24 @@ import android.app.Application
 import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.EmbeddingIndexState
+import com.example.data.EmbeddingIndexer
 import com.example.data.MemoryDatabaseHelper
 import com.example.data.MemorySyncEngine
 import com.example.data.MemorySyncOutcome
 import com.example.data.MemorySyncSummary
+import com.example.data.ModelManager
 import com.example.data.NetworkPcMemorySyncClient
 import com.example.data.PcMemorySyncClient
 import com.example.data.PendingSyncContext
 import com.example.data.ReadmeRagIndexer
+import com.example.data.TransferEvent
+import com.example.engine.EmbeddingGemmaPrompts
+import com.example.engine.SharedEmbeddingEngine
 import com.example.model.ConflictResolutionMode
 import com.example.model.MemoryConflict
 import com.example.model.MemoryEntry
+import com.example.model.ModelTransferState
 import com.example.model.PcAgentUiState
 import com.example.model.RagDocumentSummary
 import com.example.security.SecureTokenStore
@@ -48,14 +55,24 @@ data class MemoryUiState(
     val lastSyncSummary: MemorySyncSummary? = null,
     val memorySyncStatus: String? = null,
     val fts5Ready: Boolean = false,
-    val message: String? = null
+    val message: String? = null,
+    val embeddingModelDownloaded: Boolean = false,
+    val embeddingModelSizeBytes: Long = 0L,
+    val embeddingTransferState: ModelTransferState = ModelTransferState.Idle,
+    val embeddingIndexState: EmbeddingIndexState = EmbeddingIndexState(
+        modelVersion = EmbeddingGemmaPrompts.MODEL_VERSION
+    ),
 )
 
 class MemoryViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val dbHelper = MemoryDatabaseHelper(application.applicationContext)
-    private val modePrefs = application.applicationContext.getSharedPreferences(MODE_PREFS_NAME, Context.MODE_PRIVATE)
-    private val tokenStore = SecureTokenStore(application.applicationContext)
+    private val appContext = application.applicationContext
+    private val dbHelper = MemoryDatabaseHelper(appContext)
+    private val modePrefs = appContext.getSharedPreferences(MODE_PREFS_NAME, Context.MODE_PRIVATE)
+    private val tokenStore = SecureTokenStore(appContext)
+    private val embeddingManager = ModelManager(appContext, EmbeddingGemmaPrompts.MODEL_SPEC)
+    private val embeddingEngine = SharedEmbeddingEngine.get(appContext)
+    private val embeddingIndexer = EmbeddingIndexer(dbHelper, embeddingEngine)
     private var syncEngine: MemorySyncEngine = MemorySyncEngine(dbHelper, NetworkPcMemorySyncClient())
     private var pendingSyncContext: PendingSyncContext? = null
 
@@ -68,17 +85,110 @@ class MemoryViewModel(application: Application) : AndroidViewModel(application) 
 
     private var searchJob: Job? = null
     private var syncJob: Job? = null
+    private var embeddingDownloadJob: Job? = null
+    private var embeddingIndexJob: Job? = null
 
     init {
+        viewModelScope.launch {
+            embeddingIndexer.state.collect { idxState ->
+                _uiState.update { it.copy(embeddingIndexState = idxState) }
+            }
+        }
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 dbHelper.runGarbageCollection()
                 if (modePrefs.getBoolean(KEY_README_INDEXING_ENABLED, true)) {
                     dbHelper.ensureReadmeUpToDate()
                 }
+                refreshEmbeddingModelState()
+                embeddingIndexer.refreshStats()
             }
             reloadEntries()
         }
+    }
+
+    private fun refreshEmbeddingModelState() {
+        val info = embeddingManager.inspectLocalModel()
+        val downloaded = !info.absolutePath.isNullOrBlank() && info.sizeBytes > 0L
+        _uiState.update {
+            it.copy(
+                embeddingModelDownloaded = downloaded,
+                embeddingModelSizeBytes = info.sizeBytes,
+            )
+        }
+    }
+
+    fun downloadEmbeddingModel() {
+        if (embeddingDownloadJob?.isActive == true) return
+        embeddingDownloadJob = viewModelScope.launch {
+            embeddingManager.downloadModel().collect { event ->
+                when (event) {
+                    is TransferEvent.StateChanged -> {
+                        _uiState.update { it.copy(embeddingTransferState = event.state) }
+                    }
+                    is TransferEvent.Completed -> {
+                        _uiState.update {
+                            it.copy(
+                                embeddingTransferState = ModelTransferState.Idle,
+                                embeddingModelDownloaded = true,
+                                embeddingModelSizeBytes = event.info.sizeBytes,
+                                message = "EmbeddingGemma 2 Text 270M скачана",
+                            )
+                        }
+                        withContext(Dispatchers.IO) { embeddingIndexer.refreshStats() }
+                    }
+                }
+            }
+        }
+    }
+
+    fun cancelEmbeddingDownload() {
+        embeddingDownloadJob?.cancel()
+        embeddingDownloadJob = null
+        _uiState.update { it.copy(embeddingTransferState = ModelTransferState.Idle) }
+    }
+
+    fun deleteEmbeddingModel() {
+        embeddingIndexJob?.cancel()
+        embeddingDownloadJob?.cancel()
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                embeddingEngine.close()
+                embeddingManager.deleteActiveModel()
+                dbHelper.clearEmbeddingsForModel(embeddingEngine.modelId)
+                refreshEmbeddingModelState()
+                embeddingIndexer.refreshStats()
+            }
+            _uiState.update {
+                it.copy(
+                    embeddingTransferState = ModelTransferState.Idle,
+                    message = "Модель эмбеддингов и векторы удалены (BM25 продолжает работать)",
+                )
+            }
+        }
+    }
+
+    fun startEmbeddingIndexing(forceRebuild: Boolean = false) {
+        if (embeddingIndexJob?.isActive == true) return
+        val includeReadme = modePrefs.getBoolean(KEY_README_INDEXING_ENABLED, true)
+        embeddingIndexJob = viewModelScope.launch {
+            val modelPath = withContext(Dispatchers.IO) {
+                SharedEmbeddingEngine.getInstalledModelPath(appContext)
+            }
+            val result = embeddingIndexer.indexAllVerified(
+                modelPath = modelPath,
+                includeReadme = includeReadme,
+                forceRebuild = forceRebuild,
+            )
+            result.statusMessage?.let { msg ->
+                _uiState.update { it.copy(message = msg) }
+            }
+        }
+    }
+
+    fun cancelEmbeddingIndexing() {
+        embeddingIndexJob?.cancel()
+        embeddingIndexJob = null
     }
 
     internal fun setSyncClientForTest(client: PcMemorySyncClient) {
@@ -98,6 +208,7 @@ class MemoryViewModel(application: Application) : AndroidViewModel(application) 
                 val ragDocs = dbHelper.getRagDocumentSummaries()
                 val ragCount = dbHelper.countRagChunks()
                 val ftsReady = dbHelper.isFts5Ready()
+                embeddingIndexer.refreshStats()
                 ReloadSnapshot(entries, searchRes, ragDocs, ragCount, ftsReady)
             }
             _uiState.update { state ->
@@ -331,6 +442,8 @@ class MemoryViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         searchJob?.cancel()
         syncJob?.cancel()
+        embeddingDownloadJob?.cancel()
+        embeddingIndexJob?.cancel()
         dbHelper.close()
         super.onCleared()
     }

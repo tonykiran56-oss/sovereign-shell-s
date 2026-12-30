@@ -385,8 +385,8 @@ class ModelManager(
       return@flow
     }
 
-    // Check hash strictly against specification.
-    if (!actualHash.equals(spec.expectedSha256, ignoreCase = true)) {
+    val hasPinnedHash = spec.expectedSha256.isNotBlank()
+    if (hasPinnedHash && !actualHash.equals(spec.expectedSha256, ignoreCase = true)) {
       partialModelFile.delete()
       emit(
         TransferEvent.StateChanged(
@@ -411,7 +411,7 @@ class ModelManager(
     saveActiveModel(
       path = target.absolutePath,
       sha256 = actualHash,
-      imported = false,
+      imported = !hasPinnedHash,
     )
 
     emit(TransferEvent.StateChanged(ModelTransferState.Verifying(1f)))
@@ -423,8 +423,12 @@ class ModelManager(
           sizeBytes = target.length(),
           partialBytes = 0L,
           sha256 = actualHash,
-          verificationStatus = ModelVerificationStatus.VERIFIED,
-          isImported = false,
+          verificationStatus = if (hasPinnedHash) {
+            ModelVerificationStatus.VERIFIED
+          } else {
+            ModelVerificationStatus.CUSTOM_HASH_COMPUTED
+          },
+          isImported = !hasPinnedHash,
         ),
       ),
     )
