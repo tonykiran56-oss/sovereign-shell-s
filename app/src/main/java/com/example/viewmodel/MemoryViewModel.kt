@@ -73,7 +73,9 @@ class MemoryViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 dbHelper.runGarbageCollection()
-                dbHelper.seedDefaultHelpIfEmpty()
+                if (modePrefs.getBoolean(KEY_README_INDEXING_ENABLED, true)) {
+                    dbHelper.ensureReadmeUpToDate()
+                }
             }
             reloadEntries()
         }
@@ -345,5 +347,6 @@ class MemoryViewModel(application: Application) : AndroidViewModel(application) 
         private const val MODE_PREFS_NAME = "sovereign_shell_s_mode_prefs"
         private const val KEY_PC_HOST = "pc_host"
         private const val KEY_LAST_SYNC_TIME = "memory_last_sync_time"
+        private const val KEY_README_INDEXING_ENABLED = "readme_indexing_enabled"
     }
 }

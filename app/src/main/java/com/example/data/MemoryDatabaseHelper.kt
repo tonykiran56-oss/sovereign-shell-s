@@ -582,17 +582,63 @@ class MemoryDatabaseHelper(context: Context) :
         if (countRagChunks() > 0) return 0
         val chunks = ReadmeRagIndexer.buildDefaultHelpChunks(nowMs)
         replaceReadmeChunks(chunks)
+        setMetaValue(META_KEY_README_VERSION, ReadmeRagIndexer.README_VERSION)
         return chunks.size
+    }
+
+    /**
+     * Ensures built-in README chunks match [ReadmeRagIndexer.README_VERSION] when README indexing
+     * is enabled. Leaves all user facts, notes, and other RAG sources completely untouched.
+     */
+    fun ensureReadmeUpToDate(nowMs: Long = System.currentTimeMillis()): Int {
+        val currentVersion = getMetaValue(META_KEY_README_VERSION)
+        val hasReadme = countChunksForSource(ReadmeRagIndexer.README_SOURCE) > 0
+        if (currentVersion == ReadmeRagIndexer.README_VERSION && hasReadme) return 0
+        val chunks = ReadmeRagIndexer.buildDefaultHelpChunks(nowMs)
+        replaceReadmeChunks(chunks)
+        setMetaValue(META_KEY_README_VERSION, ReadmeRagIndexer.README_VERSION)
+        return chunks.size
+    }
+
+    private fun countChunksForSource(source: String): Int {
+        return readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM $TABLE_FACTS WHERE LOWER(source) = LOWER(?)",
+            arrayOf(source.trim())
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.getInt(0) else 0
+        }
+    }
+
+    private fun getMetaValue(key: String): String? {
+        return runCatching {
+            readableDatabase.rawQuery(
+                "SELECT value FROM $TABLE_META WHERE key = ?",
+                arrayOf(key)
+            ).use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        }.getOrNull()
+    }
+
+    private fun setMetaValue(key: String, value: String) {
+        val values = ContentValues().apply {
+            put("key", key)
+            put("value", value)
+        }
+        writableDatabase.insertWithOnConflict(TABLE_META, null, values, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
     /**
      * Combined offline RAG retrieval powered by SQLite FTS5 + BM25 (with Kotlin fallback
      * if FTS5 is unavailable). Strictly excludes `staging` entries.
+     * When [includeReadme] is false, `source = "readme"` chunks are excluded from search
+     * while all user memory and other sources remain untouched.
      */
     fun searchRagContext(
         query: String,
         maxUserFacts: Int = 5,
-        maxReadmeChunks: Int = 3
+        maxReadmeChunks: Int = 3,
+        includeReadme: Boolean = true
     ): List<MemoryEntry> {
         val ftsMatch = buildFts5MatchQuery(query)
         val lowerQuery = query.lowercase(Locale.ROOT)
@@ -600,8 +646,18 @@ class MemoryDatabaseHelper(context: Context) :
 
         if (fts5Available && ftsMatch.isNotBlank() && !broadRecall) {
             val ftsResult = runCatching {
-                val topRag = queryFts5(ftsMatch, ragOnly = true, limit = maxReadmeChunks)
-                val topUser = queryFts5(ftsMatch, ragOnly = false, limit = maxUserFacts)
+                val topRag = queryFts5(
+                    matchQuery = ftsMatch,
+                    ragOnly = true,
+                    limit = maxReadmeChunks,
+                    includeReadme = includeReadme,
+                )
+                val topUser = queryFts5(
+                    matchQuery = ftsMatch,
+                    ragOnly = false,
+                    limit = maxUserFacts,
+                    includeReadme = includeReadme,
+                )
                 val userWithFallback = if (topUser.size < maxUserFacts) {
                     val recent = getUserEntries(includeStaging = false).take(3)
                     (topUser + recent).distinctBy { it.id }.take(maxUserFacts)
@@ -621,7 +677,10 @@ class MemoryDatabaseHelper(context: Context) :
         val verifiedOnly = getAllEntries().filter { it.status.equals(MemoryEntry.STATUS_VERIFIED, ignoreCase = true) }
         if (verifiedOnly.isEmpty()) return emptyList()
 
-        val ragRows = verifiedOnly.filter { ReadmeRagIndexer.isRagSource(it.source) }
+        val ragRows = verifiedOnly.filter { entry ->
+            ReadmeRagIndexer.isRagSource(entry.source) &&
+                (includeReadme || !entry.source.equals(ReadmeRagIndexer.README_SOURCE, ignoreCase = true))
+        }
         val userRows = verifiedOnly.filterNot { ReadmeRagIndexer.isRagSource(it.source) }
 
         val topRag = scoreEntries(ragRows, query, limit = maxReadmeChunks, fallbackRecentCount = 0)
@@ -632,11 +691,12 @@ class MemoryDatabaseHelper(context: Context) :
     private fun queryFts5(
         matchQuery: String,
         ragOnly: Boolean,
-        limit: Int
+        limit: Int,
+        includeReadme: Boolean = true
     ): List<MemoryEntry> {
         if (limit <= 0) return emptyList()
         val filterSql = if (ragOnly) {
-            RAG_SOURCE_SQL_PREDICATE_F
+            if (includeReadme) RAG_SOURCE_SQL_PREDICATE_F else RAG_SOURCE_SQL_NO_README_F
         } else {
             "NOT ($RAG_SOURCE_SQL_PREDICATE_F)"
         }
@@ -664,11 +724,12 @@ class MemoryDatabaseHelper(context: Context) :
         return results
     }
 
-    fun searchRelevantFacts(query: String, limit: Int = 8): List<MemoryEntry> {
+    fun searchRelevantFacts(query: String, limit: Int = 8, includeReadme: Boolean = true): List<MemoryEntry> {
         return searchRagContext(
             query = query,
             maxUserFacts = (limit - 3).coerceAtLeast(2),
-            maxReadmeChunks = 3
+            maxReadmeChunks = 3,
+            includeReadme = includeReadme,
         ).take(limit)
     }
 
@@ -847,10 +908,13 @@ class MemoryDatabaseHelper(context: Context) :
         private const val TABLE_FACTS_FTS = "facts_fts"
         private const val TABLE_META = "memory_meta"
         private const val META_KEY_DIRTY = "dirty"
+        private const val META_KEY_README_VERSION = "readme_version"
         private const val RAG_SOURCE_SQL_PREDICATE =
             "(LOWER(source) IN ('readme','commands','notes','code') OR LOWER(source) LIKE 'file:%')"
         private const val RAG_SOURCE_SQL_PREDICATE_F =
             "(LOWER(f.source) IN ('readme','commands','notes','code') OR LOWER(f.source) LIKE 'file:%')"
+        private const val RAG_SOURCE_SQL_NO_README_F =
+            "(LOWER(f.source) IN ('commands','notes','code') OR LOWER(f.source) LIKE 'file:%')"
 
         fun buildFts5MatchQuery(rawQuery: String): String {
             val cleaned = rawQuery.lowercase(Locale.ROOT)

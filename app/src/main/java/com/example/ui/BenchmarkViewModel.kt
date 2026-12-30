@@ -22,11 +22,14 @@ import com.example.audio.SttUiState
 import com.example.audio.TtsUiState
 import com.example.audio.TtsVoiceMode
 import com.example.audio.VoiceSessionController
+import com.example.data.AgentsMdLoadResult
+import com.example.data.AgentsMdLoader
 import com.example.data.ChatHistoryDatabaseHelper
 import com.example.data.MemoryDatabaseHelper
 import com.example.data.ModelCatalog
 import com.example.data.ModelManager
 import com.example.data.ModelsFolderScanner
+import com.example.data.ReadmeRagIndexer
 import com.example.data.TransferEvent
 import com.example.engine.EngineLoadException
 import com.example.engine.LiteRtEngine
@@ -99,8 +102,17 @@ data class BenchmarkUiState(
   val ctxUsage: ContextUsageSnapshot = ContextUsageSnapshot(usedTokens = 0, maxTokens = 2048),
   val ctxIsApproximate: Boolean = true,
   val injectRagContext: Boolean = true,
+  val readmeIndexingEnabled: Boolean = true,
   val lastRagChunkCount: Int = 0,
   val systemPrompt: String = "",
+  val agentsMdEnabled: Boolean = false,
+  val agentsMdFolderUri: String? = null,
+  val agentsMdFolderName: String? = null,
+  val agentsMdContent: String = "",
+  val agentsMdTruncated: Boolean = false,
+  val agentsMdStatusMessage: String? = null,
+  val autoCompressEnabled: Boolean = true,
+  val lastContextCompressed: Boolean = false,
   val missingModelNoticeSpec: ModelSpec? = null,
   val ttsState: TtsUiState = TtsUiState(),
   val showOnlineTtsConsentDialog: Boolean = false,
@@ -125,6 +137,9 @@ data class BenchmarkUiState(
 
   val isEngineLoaded: Boolean
     get() = engineState is EngineState.Ready || engineState is EngineState.Generating
+
+  val isAgentsMdActive: Boolean
+    get() = agentsMdEnabled && agentsMdContent.isNotBlank()
 }
 
 class BenchmarkViewModel(
@@ -155,6 +170,10 @@ class BenchmarkViewModel(
   private val historySeq = AtomicLong(System.currentTimeMillis() * 1000L)
   @Volatile
   private var needsHistoryReplay: Boolean = false
+  @Volatile
+  private var activeCompressedSummary: String = ""
+  @Volatile
+  private var activeCompressedMessageCount: Int = 0
   private var pendingQuickTurnId: Long? = null
   private val sttPrefs = application.applicationContext.getSharedPreferences(STT_PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -202,6 +221,10 @@ class BenchmarkViewModel(
     allowedBackends = initialAllowedBackends,
   )
   private val savedFolderUriString = modePrefs.getString(KEY_MODELS_FOLDER_URI, null)
+  private val savedAgentsEnabled = modePrefs.getBoolean(KEY_AGENTS_ENABLED, false)
+  private val savedAgentsFolderUri = modePrefs.getString(KEY_AGENTS_FOLDER_URI, null)
+  private val savedReadmeIndexingEnabled = modePrefs.getBoolean(KEY_README_INDEXING_ENABLED, true)
+  private val savedAutoCompressEnabled = modePrefs.getBoolean(KEY_AUTO_COMPRESS_75, true)
 
   private val _uiState = MutableStateFlow(
     BenchmarkUiState(
@@ -221,7 +244,14 @@ class BenchmarkViewModel(
           runCatching { ModelsFolderScanner.getFolderDisplayName(application.applicationContext, Uri.parse(it)) }.getOrNull()
         },
       ),
+      readmeIndexingEnabled = savedReadmeIndexingEnabled,
       systemPrompt = modePrefs.getString(KEY_SYSTEM_PROMPT, "").orEmpty(),
+      agentsMdEnabled = savedAgentsEnabled,
+      agentsMdFolderUri = savedAgentsFolderUri,
+      agentsMdFolderName = savedAgentsFolderUri?.let {
+        runCatching { ModelsFolderScanner.getFolderDisplayName(application.applicationContext, Uri.parse(it)) }.getOrNull()
+      },
+      autoCompressEnabled = savedAutoCompressEnabled,
       activeChatId = newChatId(),
       ctxUsage = ChatContextBudgetHelper.estimateUsage(
         nCtx = DeviceRamHelper.autoContextSizeForModel(
@@ -285,6 +315,16 @@ class BenchmarkViewModel(
     if (!savedFolderUriString.isNullOrBlank()) {
       viewModelScope.launch {
         restoreSavedModelsFolder(savedFolderUriString)
+      }
+    }
+    if (savedAgentsEnabled && !savedAgentsFolderUri.isNullOrBlank()) {
+      viewModelScope.launch {
+        reloadAgentsMdInternal(savedAgentsFolderUri, notifyOnIssue = false)
+      }
+    }
+    if (savedReadmeIndexingEnabled) {
+      viewModelScope.launch(Dispatchers.IO) {
+        runCatching { memoryDb.ensureReadmeUpToDate() }
       }
     }
   }
@@ -1261,6 +1301,197 @@ class BenchmarkViewModel(
     _uiState.update { state -> withCtxUsage(state.copy(systemPrompt = "")) }
   }
 
+  // ---- Stage R5.1: AGENTS.md, README indexing, Auto context compression ----
+
+  fun toggleAgentsMdEnabled() {
+    val nextEnabled = !_uiState.value.agentsMdEnabled
+    modePrefs.edit().putBoolean(KEY_AGENTS_ENABLED, nextEnabled).apply()
+    val folderUri = _uiState.value.agentsMdFolderUri
+    if (!nextEnabled) {
+      _uiState.update { state ->
+        withCtxUsage(
+          state.copy(
+            agentsMdEnabled = false,
+            agentsMdStatusMessage = if (folderUri.isNullOrBlank()) null else "AGENTS.md выключен.",
+          )
+        )
+      }
+      return
+    }
+    if (folderUri.isNullOrBlank()) {
+      _uiState.update { state ->
+        withCtxUsage(
+          state.copy(
+            agentsMdEnabled = true,
+            agentsMdContent = "",
+            agentsMdTruncated = false,
+            agentsMdStatusMessage = "Выберите папку с файлом AGENTS.md.",
+          )
+        )
+      }
+    } else {
+      _uiState.update { state -> withCtxUsage(state.copy(agentsMdEnabled = true)) }
+      viewModelScope.launch {
+        reloadAgentsMdInternal(folderUri, notifyOnIssue = true)
+      }
+    }
+  }
+
+  fun onAgentsFolderSelected(treeUri: Uri) {
+    val context = getApplication<Application>().applicationContext
+    val uriString = treeUri.toString()
+    runCatching {
+      context.contentResolver.takePersistableUriPermission(
+        treeUri,
+        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+      )
+    }
+    modePrefs.edit()
+      .putString(KEY_AGENTS_FOLDER_URI, uriString)
+      .putBoolean(KEY_AGENTS_ENABLED, true)
+      .apply()
+    val folderName = runCatching {
+      ModelsFolderScanner.getFolderDisplayName(context, treeUri)
+    }.getOrDefault("Выбранная папка")
+    _uiState.update { state ->
+      withCtxUsage(
+        state.copy(
+          agentsMdEnabled = true,
+          agentsMdFolderUri = uriString,
+          agentsMdFolderName = folderName,
+        )
+      )
+    }
+    viewModelScope.launch {
+      reloadAgentsMdInternal(uriString, notifyOnIssue = true)
+    }
+  }
+
+  fun clearAgentsFolder() {
+    modePrefs.edit()
+      .remove(KEY_AGENTS_FOLDER_URI)
+      .putBoolean(KEY_AGENTS_ENABLED, false)
+      .apply()
+    _uiState.update { state ->
+      withCtxUsage(
+        state.copy(
+          agentsMdEnabled = false,
+          agentsMdFolderUri = null,
+          agentsMdFolderName = null,
+          agentsMdContent = "",
+          agentsMdTruncated = false,
+          agentsMdStatusMessage = null,
+        )
+      )
+    }
+  }
+
+  private suspend fun reloadAgentsMdInternal(uriString: String, notifyOnIssue: Boolean) {
+    val context = getApplication<Application>().applicationContext
+    val parsedUri = runCatching { Uri.parse(uriString) }.getOrNull()
+    val result = if (parsedUri == null) {
+      AgentsMdLoadResult.AccessError("Недействительный адрес папки AGENTS.md. Выберите папку заново.")
+    } else {
+      withContext(Dispatchers.IO) {
+        AgentsMdLoader.loadFromTreeUri(context, parsedUri)
+      }
+    }
+    val statusMsg = AgentsMdLoader.buildStatusMessage(result)
+    _uiState.update { state ->
+      val updated = when (result) {
+        is AgentsMdLoadResult.Loaded -> state.copy(
+          agentsMdFolderName = result.folderName,
+          agentsMdContent = result.content,
+          agentsMdTruncated = result.truncated,
+          agentsMdStatusMessage = statusMsg,
+          transientMessage = if (result.truncated || notifyOnIssue) statusMsg else state.transientMessage,
+        )
+        is AgentsMdLoadResult.MissingFile -> state.copy(
+          agentsMdFolderName = result.folderName,
+          agentsMdContent = "",
+          agentsMdTruncated = false,
+          agentsMdStatusMessage = statusMsg,
+          transientMessage = if (notifyOnIssue) statusMsg else state.transientMessage,
+        )
+        is AgentsMdLoadResult.AccessError -> state.copy(
+          agentsMdContent = "",
+          agentsMdTruncated = false,
+          agentsMdStatusMessage = statusMsg,
+          transientMessage = if (notifyOnIssue) statusMsg else state.transientMessage,
+        )
+        AgentsMdLoadResult.NotConfigured -> state.copy(
+          agentsMdContent = "",
+          agentsMdTruncated = false,
+          agentsMdStatusMessage = null,
+        )
+      }
+      withCtxUsage(updated)
+    }
+  }
+
+  internal fun setAgentsMdForTest(
+    enabled: Boolean,
+    content: String,
+    folderName: String? = "test_folder",
+    truncated: Boolean = false,
+    statusMessage: String? = null,
+  ) {
+    modePrefs.edit().putBoolean(KEY_AGENTS_ENABLED, enabled).apply()
+    _uiState.update { state ->
+      withCtxUsage(
+        state.copy(
+          agentsMdEnabled = enabled,
+          agentsMdFolderName = folderName,
+          agentsMdContent = content,
+          agentsMdTruncated = truncated,
+          agentsMdStatusMessage = statusMessage,
+        )
+      )
+    }
+  }
+
+  fun toggleReadmeIndexing() {
+    val nextEnabled = !_uiState.value.readmeIndexingEnabled
+    modePrefs.edit().putBoolean(KEY_README_INDEXING_ENABLED, nextEnabled).apply()
+    _uiState.update { state ->
+      state.copy(
+        readmeIndexingEnabled = nextEnabled,
+        transientMessage = if (nextEnabled) {
+          "Индексация README включена."
+        } else {
+          "README убран из поиска. Остальная память не затронута."
+        },
+      )
+    }
+    if (nextEnabled) {
+      viewModelScope.launch(Dispatchers.IO) {
+        runCatching { memoryDb.ensureReadmeUpToDate() }
+      }
+    }
+  }
+
+  fun toggleAutoCompress() {
+    val nextEnabled = !_uiState.value.autoCompressEnabled
+    modePrefs.edit().putBoolean(KEY_AUTO_COMPRESS_75, nextEnabled).apply()
+    if (!nextEnabled) {
+      activeCompressedSummary = ""
+      activeCompressedMessageCount = 0
+    }
+    _uiState.update { state ->
+      state.copy(
+        autoCompressEnabled = nextEnabled,
+        lastContextCompressed = if (nextEnabled) state.lastContextCompressed else false,
+        transientMessage = if (nextEnabled) {
+          "Автосжатие контекста при 75% включено."
+        } else {
+          "Автосжатие выключено: старые сообщения обрезаются по лимиту."
+        },
+      )
+    }
+  }
+
+  internal fun getActiveCompressedSummaryForTest(): String = activeCompressedSummary
+
   fun refreshChatThreads() {
     viewModelScope.launch {
       val threads = withContext(chatDbDispatcher) {
@@ -1274,6 +1505,8 @@ class BenchmarkViewModel(
     viewModelScope.launch {
       stopGenerationAndWait()
       needsHistoryReplay = false
+      activeCompressedSummary = ""
+      activeCompressedMessageCount = 0
       llmEngine.resetConversation()
       val nextChatId = newChatId()
       val threads = withContext(chatDbDispatcher) { chatHistoryDb.listChats() }
@@ -1286,6 +1519,7 @@ class BenchmarkViewModel(
             lastSentPrompt = "",
             responseText = "",
             lastRagChunkCount = 0,
+            lastContextCompressed = false,
             lastResponseFromQuickAction = false,
             lastResponseBadge = null,
             lastErrorText = null,
@@ -1306,6 +1540,8 @@ class BenchmarkViewModel(
     viewModelScope.launch {
       stopGenerationAndWait()
       needsHistoryReplay = false
+      activeCompressedSummary = ""
+      activeCompressedMessageCount = 0
       llmEngine.resetConversation()
       val chatId = _uiState.value.activeChatId
       val threads = withContext(chatDbDispatcher) {
@@ -1320,6 +1556,7 @@ class BenchmarkViewModel(
             lastSentPrompt = "",
             responseText = "",
             lastRagChunkCount = 0,
+            lastContextCompressed = false,
             lastResponseFromQuickAction = false,
             lastResponseBadge = null,
             lastErrorText = null,
@@ -1340,6 +1577,8 @@ class BenchmarkViewModel(
   fun openChat(chatId: String) {
     viewModelScope.launch {
       stopGenerationAndWait()
+      activeCompressedSummary = ""
+      activeCompressedMessageCount = 0
       llmEngine.resetConversation()
       val (turns, threads) = withContext(chatDbDispatcher) {
         chatHistoryDb.loadTurns(chatId) to chatHistoryDb.listChats()
@@ -1362,6 +1601,7 @@ class BenchmarkViewModel(
             lastResponseBadge = lastTurn?.badge,
             lastErrorText = lastTurn?.errorText,
             lastRagChunkCount = 0,
+            lastContextCompressed = false,
           )
         )
       }
@@ -1374,6 +1614,8 @@ class BenchmarkViewModel(
       val deletingActive = _uiState.value.activeChatId == chatId
       if (deletingActive) {
         needsHistoryReplay = false
+        activeCompressedSummary = ""
+        activeCompressedMessageCount = 0
         llmEngine.resetConversation()
       }
       val threads = withContext(chatDbDispatcher) {
@@ -1390,6 +1632,7 @@ class BenchmarkViewModel(
               lastSentPrompt = "",
               responseText = "",
               lastRagChunkCount = 0,
+              lastContextCompressed = false,
               lastResponseFromQuickAction = false,
               lastResponseBadge = null,
               lastErrorText = null,
@@ -1410,6 +1653,8 @@ class BenchmarkViewModel(
     viewModelScope.launch {
       stopGenerationAndWait()
       needsHistoryReplay = false
+      activeCompressedSummary = ""
+      activeCompressedMessageCount = 0
       llmEngine.resetConversation()
       withContext(chatDbDispatcher) {
         chatHistoryDb.deleteAllChats()
@@ -1423,6 +1668,7 @@ class BenchmarkViewModel(
             lastSentPrompt = "",
             responseText = "",
             lastRagChunkCount = 0,
+            lastContextCompressed = false,
             lastResponseFromQuickAction = false,
             lastResponseBadge = null,
             lastErrorText = null,
@@ -1443,9 +1689,14 @@ class BenchmarkViewModel(
 
   private fun withCtxUsage(state: BenchmarkUiState): BenchmarkUiState {
     val nCtx = currentModelContextLimit(state.modelSpec)
+    val effectiveSystem = AgentsMdLoader.composeSystemPrompt(
+      baseSystemPrompt = state.systemPrompt,
+      agentsMdEnabled = state.agentsMdEnabled,
+      agentsMdContent = state.agentsMdContent,
+    )
     val usage = ChatContextBudgetHelper.estimateUsage(
       nCtx = nCtx,
-      systemPrompt = state.systemPrompt,
+      systemPrompt = effectiveSystem,
       turns = state.sessionHistory,
       currentPrompt = state.promptText,
       injectRagContext = state.injectRagContext,
@@ -2026,11 +2277,17 @@ class BenchmarkViewModel(
     val loadDuration = (_uiState.value.engineState as? EngineState.Ready)?.loadDurationMs
       ?: _uiState.value.metrics.engineLoadMs
     val useRag = _uiState.value.injectRagContext
+    val includeReadme = _uiState.value.readmeIndexingEnabled
+    val autoCompress = _uiState.value.autoCompressEnabled
     val turnId = historySeq.incrementAndGet()
     val turnNowMs = System.currentTimeMillis()
     val chatId = _uiState.value.activeChatId
-    val historySnapshotForReplay = if (needsHistoryReplay) _uiState.value.sessionHistory else emptyList()
+    val historyBeforeTurn = _uiState.value.sessionHistory
+    val historySnapshotForReplay = if (needsHistoryReplay) historyBeforeTurn else emptyList()
     val shouldReplayHistory = needsHistoryReplay && historySnapshotForReplay.isNotEmpty()
+    val prevCompressedSummary = activeCompressedSummary
+    val prevCompressedCount = activeCompressedMessageCount
+    val prevLastContextCompressed = _uiState.value.lastContextCompressed
     needsHistoryReplay = false
 
     val appendedTurn = ChatSessionTurn(
@@ -2054,16 +2311,24 @@ class BenchmarkViewModel(
     }
     persistTurnAsync(chatId, appendedTurn)
 
-    val customSystemPrompt = _uiState.value.systemPrompt.trim()
+    // Effective system prompt (with optional AGENTS.md rules) is applied ONLY in Phone mode.
+    val effectiveSystemPrompt = AgentsMdLoader.composeSystemPrompt(
+      baseSystemPrompt = _uiState.value.systemPrompt,
+      agentsMdEnabled = _uiState.value.agentsMdEnabled,
+      agentsMdContent = _uiState.value.agentsMdContent,
+    )
     val modelContextLimit = currentModelContextLimit(activeSpec)
     generationJob = viewModelScope.launch {
       val (ragPrompt, ragCount) = if (useRag) {
         withContext(Dispatchers.IO) {
-          memoryDb.seedDefaultHelpIfEmpty()
+          if (includeReadme) {
+            memoryDb.ensureReadmeUpToDate()
+          }
           val hits = memoryDb.searchRagContext(
             query = userPrompt,
             maxUserFacts = 3,
-            maxReadmeChunks = 2,
+            maxReadmeChunks = if (includeReadme) 2 else 0,
+            includeReadme = includeReadme,
           )
           if (hits.isEmpty()) {
             userPrompt to 0
@@ -2082,28 +2347,48 @@ class BenchmarkViewModel(
       } else {
         userPrompt to 0
       }
-      // Stage R4: When continuing an opened historical chat, replay ONLY the recent turns
-      // that fit within the model's context budget via ContextBudgetManager.
-      val replayPrefix = if (shouldReplayHistory) {
-        val selected = ChatContextBudgetHelper.selectHistoryForReplay(
-          nCtx = modelContextLimit,
-          systemPrompt = customSystemPrompt,
-          historyTurns = historySnapshotForReplay,
-          newUserPrompt = ragPrompt,
-          reservedOutputTokens = generationConfig.maxOutputToken,
-        )
-        ChatContextBudgetHelper.formatHistoryPrefix(selected)
-      } else {
-        ""
+
+      // Stage R5.1: Auto context compression at 75% (leaves UI history untouched; commits only on success).
+      val compressionPlan = ChatContextBudgetHelper.planCompression(
+        nCtx = modelContextLimit,
+        systemPrompt = effectiveSystemPrompt,
+        historyTurns = historyBeforeTurn,
+        newUserPrompt = ragPrompt,
+        autoCompressEnabled = autoCompress,
+        injectRagContext = useRag,
+        lastRagChunkCount = ragCount,
+        existingSummary = prevCompressedSummary,
+        existingSummarizedCount = prevCompressedCount,
+      )
+      val historyPrefix = when {
+        compressionPlan.didCompress -> {
+          llmEngine.resetConversation()
+          compressionPlan.formatPrefix()
+        }
+        autoCompress && prevCompressedSummary.isNotBlank() && shouldReplayHistory -> {
+          compressionPlan.formatPrefix()
+        }
+        shouldReplayHistory -> {
+          val selected = ChatContextBudgetHelper.selectHistoryForReplay(
+            nCtx = modelContextLimit,
+            systemPrompt = effectiveSystemPrompt,
+            historyTurns = historySnapshotForReplay,
+            newUserPrompt = ragPrompt,
+            reservedOutputTokens = generationConfig.maxOutputToken,
+          )
+          ChatContextBudgetHelper.formatHistoryPrefix(selected)
+        }
+        else -> ""
       }
-      // Custom system prompt is applied ONLY in Phone mode (PC mode sends raw user command only).
+
+      // Custom system prompt + AGENTS.md are applied ONLY in Phone mode (PC mode sends raw user command only).
       val fullPrompt = buildString {
-        if (customSystemPrompt.isNotEmpty()) {
-          append(customSystemPrompt)
+        if (effectiveSystemPrompt.isNotEmpty()) {
+          append(effectiveSystemPrompt)
           append("\n\n")
         }
-        if (replayPrefix.isNotEmpty()) {
-          append(replayPrefix)
+        if (historyPrefix.isNotEmpty()) {
+          append(historyPrefix)
         }
         append(ragPrompt)
       }
@@ -2211,6 +2496,18 @@ class BenchmarkViewModel(
           EngineState.Unloaded
         }
         val finalResponse = accumulated.toString()
+        val compressionSucceeded = compressionPlan.didCompress && !stoppedByUser && !failedWithError
+        if (compressionPlan.didCompress) {
+          if (compressionSucceeded) {
+            activeCompressedSummary = compressionPlan.summaryText
+            activeCompressedMessageCount = compressionPlan.summarizedMessageCount
+          } else {
+            // Stop or Error: restore previous compression state and replay cleanly next turn.
+            activeCompressedSummary = prevCompressedSummary
+            activeCompressedMessageCount = prevCompressedCount
+            needsHistoryReplay = true
+          }
+        }
         var finishedTurn: ChatSessionTurn? = null
         _uiState.update { state ->
           val nextHistory = SessionChatHistory.finishTurn(
@@ -2225,6 +2522,16 @@ class BenchmarkViewModel(
             state.copy(
               engineState = nextEngineState,
               sessionHistory = nextHistory,
+              lastContextCompressed = if (compressionPlan.didCompress) {
+                if (compressionSucceeded) true else prevLastContextCompressed
+              } else {
+                state.lastContextCompressed
+              },
+              transientMessage = if (compressionSucceeded) {
+                "Контекст сжат"
+              } else {
+                state.transientMessage
+              },
               metrics = state.metrics.copy(
                 timeToFirstTokenMs = firstTokenMs,
                 totalGenerationMs = totalMs,
@@ -2565,6 +2872,10 @@ class BenchmarkViewModel(
     private const val KEY_SELECTED_BACKEND = "selected_backend"
     private const val KEY_MODELS_FOLDER_URI = "models_folder_uri"
     private const val KEY_SYSTEM_PROMPT = "custom_system_prompt"
+    private const val KEY_AGENTS_ENABLED = "agents_md_enabled"
+    private const val KEY_AGENTS_FOLDER_URI = "agents_md_folder_uri"
+    private const val KEY_README_INDEXING_ENABLED = "readme_indexing_enabled"
+    private const val KEY_AUTO_COMPRESS_75 = "auto_compress_75_enabled"
     private const val STT_PREFS_NAME = "sovereign_shell_s_stt_prefs"
     private const val KEY_STT_ENGINE = "stt_engine"
     private const val KEY_VOSK_SHA256 = "vosk_verified_sha256"

@@ -207,20 +207,54 @@ fun OrbDialogSheet(
                     )
                 }
 
-                Text(
-                    text = displayModel,
-                    style = MaterialTheme.typography.titleSmall.copy(
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 14.sp,
-                    ),
-                    color = TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                Row(
                     modifier = Modifier
                         .weight(1f)
-                        .padding(horizontal = 4.dp)
-                        .testTag("dialog_sheet_model_title"),
-                )
+                        .padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = displayModel,
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp,
+                        ),
+                        color = TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .testTag("dialog_sheet_model_title"),
+                    )
+                    if (uiState.chatTarget == ChatTarget.PHONE && uiState.isAgentsMdActive) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(BioluminescentCyan.copy(alpha = 0.14f))
+                                .border(
+                                    0.8.dp,
+                                    BioluminescentCyan.copy(alpha = 0.5f),
+                                    RoundedCornerShape(6.dp),
+                                )
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                .testTag("dialog_sheet_agents_badge"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "AGENTS",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    letterSpacing = 0.5.sp,
+                                ),
+                                color = BioluminescentCyan,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
 
                 IconButton(
                     onClick = onNewChat,
@@ -475,6 +509,13 @@ private fun MutedTelemetrySubtitleRow(
             appendSep()
             withStyle(SpanStyle(color = TextSecondary.copy(alpha = 0.85f))) {
                 append(String.format(Locale.US, "АКБ %.1f°C", batteryTempCelsius))
+            }
+        }
+
+        if (uiState.lastContextCompressed && uiState.chatTarget == ChatTarget.PHONE) {
+            appendSep()
+            withStyle(SpanStyle(color = BioluminescentCyan.copy(alpha = 0.85f))) {
+                append("сжат")
             }
         }
     }

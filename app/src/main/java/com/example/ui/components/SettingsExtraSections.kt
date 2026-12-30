@@ -19,6 +19,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.Button
@@ -47,6 +49,8 @@ import com.example.BuildConfig
 import com.example.model.ChatMode
 import com.example.model.ConflictResolutionMode
 import com.example.model.ModelSpec
+import com.example.data.AgentsMdLoader
+import com.example.ui.theme.AmberWarmup
 import com.example.ui.theme.BioluminescentCyan
 import com.example.ui.theme.EmeraldReady
 import com.example.ui.theme.JetBrainsMonoFamily
@@ -64,8 +68,18 @@ fun PromptSettingsSectionBody(
     injectRagContext: Boolean,
     lastRagChunkCount: Int,
     isGenerating: Boolean,
+    agentsMdEnabled: Boolean = false,
+    agentsMdFolderName: String? = null,
+    agentsMdContentLength: Int = 0,
+    agentsMdTruncated: Boolean = false,
+    agentsMdStatusMessage: String? = null,
+    autoCompressEnabled: Boolean = true,
     onSystemPromptChange: (String) -> Unit,
     onClearSystemPrompt: () -> Unit,
+    onToggleAgentsMd: () -> Unit = {},
+    onChooseAgentsFolder: () -> Unit = {},
+    onClearAgentsFolder: () -> Unit = {},
+    onToggleAutoCompress: () -> Unit = {},
 ) {
     val genConfig = activeMode.generationConfig
 
@@ -156,6 +170,156 @@ fun PromptSettingsSectionBody(
                 )
             }
         }
+
+        HorizontalDivider(color = TitaniumBorder)
+
+        // Stage R5.1: AGENTS.md toggle + SAF folder picker + status/truncation/error hint
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp),
+                ) {
+                    Text(
+                        text = "AGENTS.md",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextPrimary,
+                    )
+                    Text(
+                        text = "Правила из папки (до ${AgentsMdLoader.MAX_AGENTS_CHARS} симв.) для режима «Телефон».",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary,
+                    )
+                }
+                Switch(
+                    checked = agentsMdEnabled,
+                    onCheckedChange = { onToggleAgentsMd() },
+                    enabled = !isGenerating,
+                    modifier = Modifier.testTag("settings_agents_md_toggle"),
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onChooseAgentsFolder,
+                    enabled = !isGenerating,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, TitaniumBorder),
+                    contentPadding = PaddingValues(horizontal = 12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("settings_agents_md_pick_folder_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.FolderOpen,
+                        contentDescription = null,
+                        tint = BioluminescentCyan,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = agentsMdFolderName ?: "Выбрать папку",
+                        color = TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                if (!agentsMdFolderName.isNullOrBlank()) {
+                    OutlinedButton(
+                        onClick = onClearAgentsFolder,
+                        enabled = !isGenerating,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, TitaniumBorder),
+                        contentPadding = PaddingValues(horizontal = 12.dp),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("settings_agents_md_clear_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.DeleteOutline,
+                            contentDescription = "Убрать папку AGENTS.md",
+                            tint = TextSecondary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
+
+            if (!agentsMdStatusMessage.isNullOrBlank()) {
+                val hintColor = when {
+                    agentsMdTruncated -> AmberWarmup
+                    agentsMdEnabled && agentsMdContentLength > 0 -> EmeraldReady
+                    else -> AmberWarmup
+                }
+                Row(
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_agents_md_status"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Description,
+                        contentDescription = null,
+                        tint = hintColor,
+                        modifier = Modifier
+                            .padding(top = 2.dp)
+                            .size(16.dp),
+                    )
+                    Text(
+                        text = agentsMdStatusMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = hintColor,
+                    )
+                }
+            }
+        }
+
+        HorizontalDivider(color = TitaniumBorder)
+
+        // Stage R5.1: Auto context compression at 75%
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 12.dp),
+            ) {
+                Text(
+                    text = "Сжатие контекста: авто при 75%",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextPrimary,
+                )
+                Text(
+                    text = "Старые сообщения заменяются для модели сводкой, последние 4 остаются дословно. Выкл. — обычная обрезка.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary,
+                )
+            }
+            Switch(
+                checked = autoCompressEnabled,
+                onCheckedChange = { onToggleAutoCompress() },
+                enabled = !isGenerating,
+                modifier = Modifier.testTag("settings_auto_compress_toggle"),
+            )
+        }
     }
 }
 
@@ -163,7 +327,9 @@ fun PromptSettingsSectionBody(
 fun MemorySettingsSectionBody(
     memoryState: MemoryUiState,
     injectRagContext: Boolean,
+    readmeIndexingEnabled: Boolean = true,
     onToggleInjectRag: () -> Unit,
+    onToggleReadmeIndexing: () -> Unit = {},
     onSelectConflictMode: (ConflictResolutionMode) -> Unit,
     onSyncMemory: () -> Unit,
     onReindexHelp: () -> Unit,
@@ -229,6 +395,37 @@ fun MemorySettingsSectionBody(
                 checked = injectRagContext,
                 onCheckedChange = { onToggleInjectRag() },
                 modifier = Modifier.testTag("settings_rag_toggle_switch"),
+            )
+        }
+
+        // Stage R5.1: README indexing toggle
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 12.dp),
+            ) {
+                Text(
+                    text = "Индексация README",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextPrimary,
+                )
+                Text(
+                    text = "Вкл. — ответы на «как ты работаешь» по справке S. Выкл. — README убран из поиска, остальная память не тронута.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary,
+                )
+            }
+            Switch(
+                checked = readmeIndexingEnabled,
+                onCheckedChange = { onToggleReadmeIndexing() },
+                modifier = Modifier.testTag("settings_readme_indexing_toggle"),
             )
         }
 

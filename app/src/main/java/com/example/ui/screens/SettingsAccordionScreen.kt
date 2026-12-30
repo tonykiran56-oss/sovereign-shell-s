@@ -142,6 +142,14 @@ fun SettingsAccordionScreen(
         }
     }
 
+    val agentsFolderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        if (uri != null) {
+            benchmarkViewModel.onAgentsFolderSelected(uri)
+        }
+    }
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -213,10 +221,15 @@ fun SettingsAccordionScreen(
         is EngineState.Generating -> "${st.backend.label} · генерация"
         is EngineState.Error -> "${st.backend.label} · ошибка"
     }
-    val promptSubtitle = if (uiState.systemPrompt.isBlank()) {
-        "По умолчанию · ${uiState.activeMode.label}"
-    } else {
-        "Свой промт · ${uiState.systemPrompt.trim().length} симв."
+    val promptSubtitle = buildString {
+        if (uiState.systemPrompt.isBlank()) {
+            append("По умолчанию · ${uiState.activeMode.label}")
+        } else {
+            append("Свой промт · ${uiState.systemPrompt.trim().length} симв.")
+        }
+        if (uiState.isAgentsMdActive) {
+            append(" · AGENTS")
+        }
     }
     val sttLabel = if (uiState.sttState.selectedEngine == SttEngine.VOSK_OFFLINE) "Vosk" else "Android STT"
     val voiceSubtitle = "${if (uiState.ttsState.enabled) "TTS вкл." else "TTS выкл."} · $sttLabel"
@@ -339,8 +352,18 @@ fun SettingsAccordionScreen(
                             injectRagContext = uiState.injectRagContext,
                             lastRagChunkCount = uiState.lastRagChunkCount,
                             isGenerating = uiState.isGenerating,
+                            agentsMdEnabled = uiState.agentsMdEnabled,
+                            agentsMdFolderName = uiState.agentsMdFolderName,
+                            agentsMdContentLength = uiState.agentsMdContent.length,
+                            agentsMdTruncated = uiState.agentsMdTruncated,
+                            agentsMdStatusMessage = uiState.agentsMdStatusMessage,
+                            autoCompressEnabled = uiState.autoCompressEnabled,
                             onSystemPromptChange = benchmarkViewModel::updateSystemPrompt,
                             onClearSystemPrompt = benchmarkViewModel::clearSystemPrompt,
+                            onToggleAgentsMd = benchmarkViewModel::toggleAgentsMdEnabled,
+                            onChooseAgentsFolder = { agentsFolderPickerLauncher.launch(null) },
+                            onClearAgentsFolder = benchmarkViewModel::clearAgentsFolder,
+                            onToggleAutoCompress = benchmarkViewModel::toggleAutoCompress,
                         )
 
                         SettingsSection.VOICE_AUDIO -> Column(
@@ -368,7 +391,9 @@ fun SettingsAccordionScreen(
                         SettingsSection.MEMORY -> MemorySettingsSectionBody(
                             memoryState = memoryState,
                             injectRagContext = uiState.injectRagContext,
+                            readmeIndexingEnabled = uiState.readmeIndexingEnabled,
                             onToggleInjectRag = benchmarkViewModel::toggleInjectRagContext,
+                            onToggleReadmeIndexing = benchmarkViewModel::toggleReadmeIndexing,
                             onSelectConflictMode = memoryViewModel::selectConflictMode,
                             onSyncMemory = memoryViewModel::onSyncMemory,
                             onReindexHelp = memoryViewModel::reindexDefaultHelp,

@@ -213,5 +213,171 @@ object ChatContextBudgetHelper {
       appendLine()
     }
   }
+
+  // ---- Stage R5.1: Auto context compression at 75% ----
+
+  const val AUTO_COMPRESS_THRESHOLD_PERCENT = 75
+  const val VERBATIM_RECENT_MESSAGES = 4
+  const val MAX_SUMMARY_CHARS = 900
+  private const val MAX_SUMMARY_ITEM_CHARS = 110
+
+  data class ContextCompressionPlan(
+    val didCompress: Boolean,
+    val summaryText: String,
+    val recentVerbatimMessages: List<ChatMessage>,
+    val summarizedMessageCount: Int,
+  ) {
+    fun formatPrefix(): String {
+      if (!didCompress && summaryText.isBlank()) return formatHistoryPrefix(recentVerbatimMessages)
+      return buildString {
+        if (summaryText.isNotBlank()) {
+          appendLine("Сводка ранней части диалога:")
+          appendLine(summaryText.trim())
+          appendLine()
+        }
+        if (recentVerbatimMessages.isNotEmpty()) {
+          appendLine("Последние сообщения (дословно):")
+          for (msg in recentVerbatimMessages) {
+            val roleLabel = if (msg.role == "user") "Пользователь" else "Ассистент"
+            appendLine("$roleLabel: ${msg.content.trim()}")
+          }
+          appendLine()
+        }
+      }
+    }
+  }
+
+  /**
+   * Builds a compact deterministic extractive summary from older messages.
+   * Never mutates the UI session history or `chat_history.db`.
+   */
+  fun buildExtractiveSummary(
+    olderMessages: List<ChatMessage>,
+    previousSummary: String = "",
+    maxChars: Int = MAX_SUMMARY_CHARS,
+  ): String {
+    val lines = ArrayList<String>()
+    val cleanPrev = previousSummary.trim()
+    if (cleanPrev.isNotEmpty()) {
+      cleanPrev.lineSequence()
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .forEach { lines += it }
+    }
+    for (msg in olderMessages) {
+      val roleShort = if (msg.role == "user") "П" else "А"
+      val normalized = msg.content.replace(Regex("\\s+"), " ").trim()
+      if (normalized.isEmpty()) continue
+      val snippet = if (normalized.length <= MAX_SUMMARY_ITEM_CHARS) {
+        normalized
+      } else {
+        normalized.take(MAX_SUMMARY_ITEM_CHARS - 1).trimEnd() + "…"
+      }
+      lines += "- $roleShort: $snippet"
+    }
+    if (lines.isEmpty()) return ""
+
+    // Keep within maxChars, prioritizing the very first topic line plus the most recent lines.
+    val joined = lines.joinToString("\n")
+    if (joined.length <= maxChars) return joined
+
+    val keptTail = ArrayList<String>()
+    val header = if (lines.size > 1) lines.first() else null
+    val budgetForTail = if (header != null) (maxChars - header.length - 8).coerceAtLeast(120) else maxChars
+    var used = 0
+    val tailSource = if (header != null) lines.drop(1) else lines
+    for (line in tailSource.asReversed()) {
+      val cost = line.length + 1
+      if (used + cost <= budgetForTail || keptTail.isEmpty()) {
+        keptTail.add(0, line.take(budgetForTail))
+        used += cost
+      } else {
+        break
+      }
+    }
+    return buildString {
+      if (header != null) {
+        appendLine(header)
+        appendLine("- …")
+      }
+      append(keptTail.joinToString("\n"))
+    }.trim()
+  }
+
+  /**
+   * Computes whether context should be auto-compressed for the model prompt.
+   * When [autoCompressEnabled] is true and estimated context usage reaches >= 75%,
+   * all messages before the last [VERBATIM_RECENT_MESSAGES] are summarized and
+   * the last 4 messages stay verbatim.
+   * When [autoCompressEnabled] is false, returns `didCompress = false` so callers
+   * fall back to normal tail truncation (`selectHistoryForReplay`).
+   */
+  fun planCompression(
+    nCtx: Int,
+    systemPrompt: String,
+    historyTurns: List<ChatSessionTurn>,
+    newUserPrompt: String,
+    autoCompressEnabled: Boolean,
+    injectRagContext: Boolean,
+    lastRagChunkCount: Int = 0,
+    existingSummary: String = "",
+    existingSummarizedCount: Int = 0,
+  ): ContextCompressionPlan {
+    val allMessages = toBudgetMessages(historyTurns)
+    if (!autoCompressEnabled || allMessages.size <= VERBATIM_RECENT_MESSAGES) {
+      return ContextCompressionPlan(
+        didCompress = false,
+        summaryText = existingSummary.trim(),
+        recentVerbatimMessages = if (existingSummary.isNotBlank()) {
+          allMessages.drop(existingSummarizedCount.coerceIn(0, allMessages.size))
+        } else {
+          emptyList()
+        },
+        summarizedMessageCount = existingSummarizedCount,
+      )
+    }
+
+    val usage = estimateUsage(
+      nCtx = nCtx,
+      systemPrompt = systemPrompt,
+      turns = historyTurns,
+      currentPrompt = newUserPrompt,
+      injectRagContext = injectRagContext,
+      lastRagChunkCount = lastRagChunkCount,
+    )
+
+    if (usage.percent < AUTO_COMPRESS_THRESHOLD_PERCENT) {
+      return ContextCompressionPlan(
+        didCompress = false,
+        summaryText = existingSummary.trim(),
+        recentVerbatimMessages = if (existingSummary.isNotBlank()) {
+          allMessages.drop(existingSummarizedCount.coerceIn(0, allMessages.size))
+        } else {
+          emptyList()
+        },
+        summarizedMessageCount = existingSummarizedCount,
+      )
+    }
+
+    val splitIndex = (allMessages.size - VERBATIM_RECENT_MESSAGES).coerceAtLeast(1)
+    val recent = allMessages.subList(splitIndex, allMessages.size).toList()
+    val startForNewSummary = existingSummarizedCount.coerceIn(0, splitIndex)
+    val newlySummarized = allMessages.subList(startForNewSummary, splitIndex)
+    val summary = if (newlySummarized.isEmpty() && existingSummary.isNotBlank()) {
+      existingSummary.trim()
+    } else {
+      buildExtractiveSummary(
+        olderMessages = newlySummarized,
+        previousSummary = if (startForNewSummary > 0) existingSummary else "",
+      )
+    }
+    val actuallyCompressed = newlySummarized.isNotEmpty() || existingSummary.isBlank()
+    return ContextCompressionPlan(
+      didCompress = actuallyCompressed,
+      summaryText = summary,
+      recentVerbatimMessages = recent,
+      summarizedMessageCount = splitIndex,
+    )
+  }
 }
 
