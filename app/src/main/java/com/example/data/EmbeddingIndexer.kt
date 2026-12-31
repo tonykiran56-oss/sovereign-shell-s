@@ -49,6 +49,7 @@ class EmbeddingIndexer(
         val stats = db.getEmbeddingStats(
             modelId = engine.modelId,
             modelVersion = engine.modelVersion,
+            expectedDims = engine.outputDims,
         )
         _state.update {
             it.copy(
@@ -103,13 +104,22 @@ class EmbeddingIndexer(
             }
         }
 
-        val pruned = db.pruneOrphanedEmbeddings(engine.modelId, engine.modelVersion)
+        val pruned = db.pruneOrphanedEmbeddings(
+            modelId = engine.modelId,
+            modelVersion = engine.modelVersion,
+            expectedDims = engine.outputDims,
+        )
         val pending = db.getVerifiedEntriesNeedingEmbedding(
             modelId = engine.modelId,
             modelVersion = engine.modelVersion,
             includeReadme = includeReadme,
+            expectedDims = engine.outputDims,
         )
-        val statsBefore = db.getEmbeddingStats(engine.modelId, engine.modelVersion)
+        val statsBefore = db.getEmbeddingStats(
+            modelId = engine.modelId,
+            modelVersion = engine.modelVersion,
+            expectedDims = engine.outputDims,
+        )
         val skipped = (statsBefore.totalVerifiedCount - pending.size).coerceAtLeast(0)
 
         if (pending.isEmpty()) {
@@ -206,7 +216,11 @@ class EmbeddingIndexer(
             return@withContext failed
         }
 
-        val statsAfter = db.getEmbeddingStats(engine.modelId, engine.modelVersion)
+        val statsAfter = db.getEmbeddingStats(
+            modelId = engine.modelId,
+            modelVersion = engine.modelVersion,
+            expectedDims = engine.outputDims,
+        )
         val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
         val finished = EmbeddingIndexState(
             isRunning = false,

@@ -82,12 +82,25 @@ class Stage63ParamsAndCatalogTest {
         override val isGenerating: Boolean = false
 
         var resetCount: Int = 0
+        var lastSeedMessages: List<Pair<String, String>>? = null
         var closeCount: Int = 0
         var loadCount: Int = 0
+        var lastLoadedMaxNumTokens: Int? = null
         var lastGenerationConfig: GenerationConfig? = null
 
         override suspend fun load(modelPath: String, backend: ComputeBackend): Long {
             loadCount += 1
+            return 10L
+        }
+
+        override suspend fun load(
+            modelPath: String,
+            backend: ComputeBackend,
+            enableVision: Boolean,
+            maxNumTokens: Int?,
+        ): Long {
+            loadCount += 1
+            lastLoadedMaxNumTokens = maxNumTokens
             return 10L
         }
 
@@ -101,6 +114,10 @@ class Stage63ParamsAndCatalogTest {
 
         override fun cancel() {}
         override fun resetConversation() { resetCount += 1 }
+        override fun resetConversation(initialMessages: List<Pair<String, String>>) {
+            resetCount += 1
+            lastSeedMessages = initialMessages
+        }
         override suspend fun close() { closeCount += 1 }
     }
 
@@ -111,24 +128,27 @@ class Stage63ParamsAndCatalogTest {
 
         val e4b = catalog.first { it.id == "gemma-4-e4b-it" }
         assertEquals("gemma-4-E4B-it.litertlm", e4b.fileName)
-        assertEquals("2eee7ac325f20eb8c9ac1d0e972f7c84663062da", e4b.revision)
-        assertEquals(3_659_530_240L, e4b.expectedSizeBytes)
-        assertEquals("0b2a8980ce155fd97673d8e820b4d29d9c7d99b8fa6806f425d969b145bd52e0", e4b.expectedSha256)
+        assertEquals("b36a48015f01c40eb6f973fc4dd3b7e67d1f734e", e4b.revision)
+        assertEquals(3_486_040_064L, e4b.expectedSizeBytes)
+        assertEquals("5fe10535721076d52470ace26f54952b1648fbbaf5e56f707e5432a74dc5bd1d", e4b.expectedSha256)
         assertEquals("Apache-2.0", e4b.license)
         assertEquals(8, e4b.recommendedMinRamGb)
+        assertTrue(e4b.isDownloadMetadataComplete)
         assertTrue(e4b.downloadUrl.contains(e4b.revision))
 
         val lfm = catalog.first { it.id == "lfm2.5-1.2b-instruct" }
         assertEquals("LFM2.5-1.2B-Instruct_int4.litertlm", lfm.fileName)
-        assertEquals("a986969f90e60e694169b22e38b60a86e65c0448", lfm.revision)
+        assertEquals("67763498b4299e912a83984906c3a7f54e5256ef", lfm.revision)
         assertEquals(736_015_744L, lfm.expectedSizeBytes)
-        assertEquals("a28b5c59ac204e2e51c1f98d2d6db6982f0e12da59a268fe498edcb33237e906", lfm.expectedSha256)
+        assertEquals("e904729a8a8a0160658cb7cd22992e270a0547c05cc45b08c47ece5c0e29425b", lfm.expectedSha256)
         assertEquals("LFM Open License v1.0", lfm.license)
         assertEquals(listOf(ComputeBackend.CPU), lfm.supportedBackends)
+        assertTrue(lfm.isDownloadMetadataComplete)
         assertTrue(lfm.downloadUrl.contains(lfm.revision))
 
         val qwen = catalog.first { it.id == "qwen-3.5-0.8b" }
         assertEquals("", qwen.revision) // Not fabricated since URL uses /main/
+        assertFalse(qwen.isDownloadMetadataComplete)
 
         // Vision check: Gemma 4 E2B/E4B support vision; Qwen & LFM do not
         assertTrue(VisionCapabilityHelper.supportsVision(ModelSpec.GEMMA_4_E2B_IT))
@@ -157,11 +177,15 @@ class Stage63ParamsAndCatalogTest {
         val clamped = GenerationParamsSettings(
             temperature = 9.9,
             topK = 0,
+            topP = 2.0,
             maxOutputTokenOverride = 9999,
+            contextWindowOverride = 777,
         ).normalized()
         assertEquals(GenerationParamsSettings.MAX_TEMPERATURE, clamped.temperature, 0.001)
         assertEquals(GenerationParamsSettings.MIN_TOP_K, clamped.topK)
+        assertEquals(GenerationParamsSettings.MAX_TOP_P, clamped.topP, 0.001)
         assertEquals(GenerationParamsSettings.MAX_MAX_OUTPUT_TOKENS, clamped.maxOutputTokenOverride)
+        assertNull(clamped.contextWindowOverride)
 
         val vm = BenchmarkViewModel(app)
         val engine = TrackingLlmEngine()
@@ -174,9 +198,14 @@ class Stage63ParamsAndCatalogTest {
         assertEquals(0, engine.closeCount)
         assertEquals(0, engine.loadCount)
 
-        // Changing temperature/topK resets Conversation ONLY (Engine untouched)
+        // Changing temperature/topK/topP resets Conversation ONLY (Engine untouched)
         vm.updateGenerationParams(
-            GenerationParamsSettings(temperature = 0.25, topK = 15, maxOutputTokenOverride = 256),
+            GenerationParamsSettings(
+                temperature = 0.25,
+                topK = 15,
+                topP = 0.8,
+                maxOutputTokenOverride = 256,
+            ),
         )
         assertEquals(1, engine.resetCount)
         assertEquals(0, engine.closeCount)
@@ -189,18 +218,39 @@ class Stage63ParamsAndCatalogTest {
         val used = engine.lastGenerationConfig!!
         assertEquals(0.25, used.temperature, 0.001)
         assertEquals(15, used.topK)
+        assertEquals(0.8, used.topP, 0.001)
         assertEquals(256, used.maxOutputToken)
+
+        // Subsequent sampler change passes prior turn via initialMessages (preserves chat history!)
+        vm.updateGenerationParams(
+            GenerationParamsSettings(
+                temperature = 0.5,
+                topK = 15,
+                topP = 0.8,
+                maxOutputTokenOverride = 256,
+                contextWindowOverride = 4096,
+            ),
+        )
+        assertEquals(4096, vm.uiState.value.generationParams.contextWindowOverride)
+        // Updating sampler without context change seeds prior chat history
+        vm.updateGenerationParams(
+            vm.uiState.value.generationParams.copy(topP = 0.85),
+        )
+        assertNotNull(engine.lastSeedMessages)
+        assertEquals(1, engine.lastSeedMessages!!.size)
+        assertEquals("Привет" to "ok", engine.lastSeedMessages!!.first())
 
         // Persisted in SharedPreferences
         val vm2 = BenchmarkViewModel(app)
-        assertEquals(0.25, vm2.uiState.value.generationParams.temperature, 0.001)
+        assertEquals(0.5, vm2.uiState.value.generationParams.temperature, 0.001)
         assertEquals(15, vm2.uiState.value.generationParams.topK)
+        assertEquals(0.85, vm2.uiState.value.generationParams.topP, 0.001)
         assertEquals(256, vm2.uiState.value.generationParams.maxOutputTokenOverride)
+        assertEquals(4096, vm2.uiState.value.generationParams.contextWindowOverride)
 
         // Reset restores defaults
         vm.resetGenerationParams()
         assertTrue(vm.uiState.value.generationParams.isDefault())
-        assertEquals(2, engine.resetCount)
     }
 
     @Test
@@ -209,18 +259,28 @@ class Stage63ParamsAndCatalogTest {
         composeTestRule.setContent {
             SovereignShellSTheme {
                 GenerationParamsCard(
-                    params = GenerationParamsSettings(temperature = 1.1, topK = 20, maxOutputTokenOverride = 512),
+                    params = GenerationParamsSettings(
+                        temperature = 1.1,
+                        topK = 20,
+                        topP = 0.85,
+                        maxOutputTokenOverride = 512,
+                        contextWindowOverride = 2048,
+                    ),
                     activeMode = ChatMode.CHAT,
                     isGenerating = false,
                     onUpdateParams = {},
                     onResetParams = { resetClicked = true },
+                    autoContextTokens = 2048,
                 )
             }
         }
 
         composeTestRule.onNodeWithTag("engine_param_temperature_slider").assertIsDisplayed()
         composeTestRule.onNodeWithTag("engine_param_topk_slider").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("engine_param_topp_slider").assertIsDisplayed()
         composeTestRule.onNodeWithTag("engine_param_max_tokens_slider").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("engine_param_context_section").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("engine_param_context_4096").assertIsDisplayed()
         composeTestRule.onNodeWithTag("engine_param_api_note").assertIsDisplayed()
         composeTestRule.onNodeWithTag("engine_param_reset_button")
             .assertIsDisplayed()

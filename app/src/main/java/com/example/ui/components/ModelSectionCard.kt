@@ -179,6 +179,24 @@ fun ModelSectionCard(
         }
       }
 
+      if (!modelSpec.isDownloadMetadataComplete && !hasModel) {
+        Surface(
+          color = semantic.warningContainer,
+          shape = RoundedCornerShape(10.dp),
+          border = BorderStroke(1.dp, semantic.warning.copy(alpha = 0.45f)),
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("model_card_metadata_todo"),
+        ) {
+          Text(
+            text = "TODO: не зафиксирована ревизия/размер/SHA-256 — скачивание недоступно. Импортируйте локальный .litertlm вручную.",
+            style = MaterialTheme.typography.bodySmall,
+            color = semantic.warning,
+            modifier = Modifier.padding(10.dp),
+          )
+        }
+      }
+
       // Verification status line
       ModelStatusRow(localModel = localModel, modelSpec = modelSpec)
 
@@ -221,7 +239,7 @@ fun ModelSectionCard(
           ) {
             Button(
               onClick = { onStartOrResumeDownload(false) },
-              enabled = !isTransferring,
+              enabled = !isTransferring && modelSpec.isDownloadMetadataComplete,
               modifier = Modifier
                 .weight(1f)
                 .height(48.dp)

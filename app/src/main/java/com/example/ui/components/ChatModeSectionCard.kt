@@ -317,17 +317,22 @@ fun ChatModeSectionCard(
                                     modifier = Modifier.size(18.dp),
                                 )
                                 Text(
-                                    text = stringResource(
-                                        R.string.chat_mode_missing_model_hint,
-                                        spec.displayName,
-                                        sizeText,
-                                    ),
+                                    text = if (spec.isDownloadMetadataComplete) {
+                                        stringResource(
+                                            R.string.chat_mode_missing_model_hint,
+                                            spec.displayName,
+                                            sizeText,
+                                        )
+                                    } else {
+                                        "${spec.displayName}: не зафиксирована ревизия (TODO) — скачивание отключено, используйте импорт файла."
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = semantic.warning,
                                 )
                             }
                             Button(
                                 onClick = onDownloadActiveModel,
+                                enabled = spec.isDownloadMetadataComplete,
                                 shape = MaterialTheme.shapes.medium,
                                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                                 modifier = Modifier
@@ -342,7 +347,11 @@ fun ChatModeSectionCard(
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = stringResource(R.string.btn_download_with_size, sizeText),
+                                    text = if (spec.isDownloadMetadataComplete) {
+                                        stringResource(R.string.btn_download_with_size, sizeText)
+                                    } else {
+                                        "Скачивание недоступно (TODO)"
+                                    },
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )

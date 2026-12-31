@@ -55,6 +55,7 @@ fun GenerationParamsCard(
     onUpdateParams: (GenerationParamsSettings) -> Unit,
     onResetParams: () -> Unit,
     modifier: Modifier = Modifier,
+    autoContextTokens: Int = 2048,
 ) {
     val clean = params.normalized()
     val effectiveMaxOutputTokens = clean.maxOutputTokenOverride ?: activeMode.generationConfig.maxOutputToken
@@ -85,7 +86,7 @@ fun GenerationParamsCard(
                     color = TextPrimary,
                 )
                 ValueBadge(
-                    text = if (clean.maxOutputTokenOverride == null) {
+                    text = if (isDefault) {
                         "по умолч."
                     } else {
                         "изменено"
@@ -164,6 +165,42 @@ fun GenerationParamsCard(
                 )
             }
 
+            // Top-P (ConversationConfig.samplerConfig.topP)
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Top-P",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary,
+                    )
+                    ValueBadge(
+                        text = String.format(Locale.US, "%.2f", clean.topP),
+                        tag = "engine_param_topp_value",
+                    )
+                }
+                Slider(
+                    value = clean.topP.toFloat(),
+                    onValueChange = { raw ->
+                        val stepped = (raw * 20f).roundToInt() / 20.0
+                        onUpdateParams(clean.copy(topP = stepped))
+                    },
+                    valueRange = GenerationParamsSettings.MIN_TOP_P.toFloat()..
+                        GenerationParamsSettings.MAX_TOP_P.toFloat(),
+                    steps = 17,
+                    enabled = !isGenerating,
+                    colors = SliderDefaults.colors(
+                        thumbColor = BioluminescentCyan,
+                        activeTrackColor = BioluminescentCyan,
+                        inactiveTrackColor = TitaniumBorder,
+                    ),
+                    modifier = Modifier.testTag("engine_param_topp_slider"),
+                )
+            }
+
             // Max output tokens (ConversationConfig.maxOutputToken / sendMessageAsync maxOutputToken)
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Row(
@@ -209,12 +246,82 @@ fun GenerationParamsCard(
 
             HorizontalDivider(color = TitaniumBorder)
 
+            // Context window size (EngineConfig.maxNumTokens) — strictly separate from maxOutputToken!
+            Column(
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.testTag("engine_param_context_section"),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(
+                            text = "Контекст (maxNumTokens)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextPrimary,
+                        )
+                        Text(
+                            text = "Уровень Engine — перезагрузит модель",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextMuted,
+                        )
+                    }
+                    ValueBadge(
+                        text = clean.contextWindowOverride?.let { "$it ток." } ?: "Авто ($autoContextTokens)",
+                        tag = "engine_param_context_value",
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    val options: List<Pair<Int?, String>> = listOf(
+                        null to "Авто",
+                        1024 to "1024",
+                        2048 to "2048",
+                        4096 to "4096",
+                    )
+                    options.forEach { (preset, label) ->
+                        val selected = clean.contextWindowOverride == preset
+                        Surface(
+                            onClick = { onUpdateParams(clean.copy(contextWindowOverride = preset)) },
+                            enabled = !isGenerating,
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) BioluminescentCyan.copy(alpha = 0.14f) else ObsidianSurface,
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) BioluminescentCyan.copy(alpha = 0.65f) else TitaniumBorder,
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("engine_param_context_${preset ?: "auto"}"),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = JetBrainsMonoFamily,
+                                    ),
+                                    color = if (selected) BioluminescentCyan else TextSecondary,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = TitaniumBorder)
+
             Text(
-                text = "LiteRT-LM 0.20.0: Temperature и Top-K задаются в SamplerConfig на уровне Conversation — " +
-                    "при изменении пересоздаётся только Conversation (без перезагрузки Engine). " +
+                text = "LiteRT-LM 0.20.0: Temperature, Top-K и Top-P задаются в SamplerConfig на уровне Conversation — " +
+                    "пересоздаётся только Conversation с сохранением истории (initialMessages), без перезагрузки Engine. " +
                     "Лимит токенов ответа (maxOutputToken) передаётся на каждый запрос. " +
-                    "Размер контекста (EngineConfig.maxNumTokens) — отдельный параметр уровня Engine, " +
-                    "его смена требует перезагрузки движка.",
+                    "Размер контекста (EngineConfig.maxNumTokens) — отдельный параметр уровня Engine: " +
+                    "его изменение перезагружает модель.",
                 style = MaterialTheme.typography.labelSmall.copy(lineHeight = 15.sp),
                 color = TextMuted,
                 modifier = Modifier.testTag("engine_param_api_note"),

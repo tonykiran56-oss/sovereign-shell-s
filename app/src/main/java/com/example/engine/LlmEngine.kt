@@ -16,6 +16,13 @@ interface LlmEngine {
   suspend fun load(modelPath: String, backend: ComputeBackend, enableVision: Boolean): Long =
     load(modelPath, backend)
 
+  suspend fun load(
+    modelPath: String,
+    backend: ComputeBackend,
+    enableVision: Boolean,
+    maxNumTokens: Int?,
+  ): Long = load(modelPath, backend, enableVision)
+
   fun generate(
     prompt: String,
     generationConfig: GenerationConfig = ChatMode.CHAT.generationConfig,
@@ -39,6 +46,14 @@ interface LlmEngine {
   fun cancel()
 
   fun resetConversation() {}
+
+  /**
+   * Recreates the active Conversation preserving prior `(userPrompt, assistantReply)` turns
+   * via `ConversationConfig.initialMessages` without reloading the underlying Engine.
+   */
+  fun resetConversation(initialMessages: List<Pair<String, String>>) {
+    resetConversation()
+  }
 
   suspend fun close()
 }

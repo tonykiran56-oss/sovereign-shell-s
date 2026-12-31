@@ -25,18 +25,22 @@ import kotlinx.coroutines.withContext
 object EmbeddingGemmaPrompts {
     const val MODEL_ID = "embeddinggemma-2-text-270m"
     const val MODEL_FILE_NAME = "embeddinggemma-2-text-270m.litertlm"
+    const val MODEL_REVISION = "9be6e8b90982095dc05c2bd162e4b954ee4dbac7"
+    const val MODEL_SIZE_BYTES = 164_626_432L
+    const val MODEL_SHA256 = "2d079ee2f6f066b1f368e8d7c819f55214eaef1d0513b312321901f30ab286fb"
 
     /**
-     * Schema version stamped into `fact_embeddings.model_version` so changing the model bundle
-     * or prompt formatting invalidates stale vectors cleanly.
-     *
-     * TODO: Pin exact Hugging Face commit SHA for `litert-community/embeddinggemma-2-text-270m-litert-lm`
-     *       and verify the generic CPU `.litertlm` file SHA-256 against the repo API before shipping.
+     * Schema version stamped into `fact_embeddings.model_version` so changing the model revision,
+     * vector dimensions (256d), or prompt formatting invalidates stale vectors cleanly.
      */
-    const val MODEL_VERSION = "emb-gemma2-270m-v1"
-    const val OUTPUT_DIMS = 768
+    const val OUTPUT_DIMS = 256
+    const val MODEL_VERSION = "emb-gemma2-270m-r9be6e8b-d$OUTPUT_DIMS"
 
-    // Asymmetric retrieval prefixes from the EmbeddingGemma 2 model card.
+    // Asymmetric retrieval prefixes verbatim from the Hugging Face model card:
+    // https://huggingface.co/google/embeddinggemma-2
+    // Query: `task: search result | query: {query}`
+    // Document: `title: {title} | text: {content}` (or `title: none | text: {content}` if no title)
+    // Matryoshka truncation (e.g. 256d) MUST be L2-renormalized before cosine similarity.
     const val QUERY_PREFIX = "task: search result | query: "
     const val DOC_TITLE_PREFIX = "title: "
     const val DOC_TEXT_SEPARATOR = " | text: "
@@ -53,14 +57,12 @@ object EmbeddingGemmaPrompts {
         id = MODEL_ID,
         displayName = "EmbeddingGemma 2 Text 270M",
         fileName = MODEL_FILE_NAME,
-        downloadUrl = "https://huggingface.co/litert-community/embeddinggemma-2-text-270m-litert-lm/resolve/main/$MODEL_FILE_NAME",
-        // Approximate size from model card (~165 MB, INT4 QAT).
-        // TODO: Confirm exact Content-Length byte count and SHA-256 from Hugging Face API.
-        expectedSizeBytes = 165_000_000L,
-        expectedSha256 = "",
+        downloadUrl = "https://huggingface.co/litert-community/embeddinggemma-2-text-270m-litert-lm/resolve/$MODEL_REVISION/$MODEL_FILE_NAME",
+        expectedSizeBytes = MODEL_SIZE_BYTES,
+        expectedSha256 = MODEL_SHA256,
         license = "Apache-2.0",
         supportedBackends = listOf(ComputeBackend.CPU),
-        revision = "",
+        revision = MODEL_REVISION,
         recommendedMinRamGb = 0,
     )
 }

@@ -240,7 +240,7 @@ fun SettingsAccordionScreen(
     }
     val sttLabel = if (uiState.sttState.selectedEngine == SttEngine.VOSK_OFFLINE) "Vosk" else "Android STT"
     val voiceSubtitle = "${if (uiState.ttsState.enabled) "TTS вкл." else "TTS выкл."} · $sttLabel"
-    val memorySubtitle = "${if (memoryState.fts5Ready) "FTS5" else "Fallback"} · ${memoryState.memoryEntries.size} зап."
+    val memorySubtitle = "${if (memoryState.fts5Ready) "FTS5" else "Okapi BM25"} · ${memoryState.memoryEntries.size} зап."
     val networkSubtitle = if (uiState.chatTarget == ChatTarget.PC) {
         if (uiState.pcState.isReachable) "ПК · на связи" else "ПК · не проверен"
     } else {
@@ -350,6 +350,11 @@ fun SettingsAccordionScreen(
                                 isGenerating = uiState.isGenerating,
                                 onUpdateParams = benchmarkViewModel::updateGenerationParams,
                                 onResetParams = benchmarkViewModel::resetGenerationParams,
+                                autoContextTokens = com.example.model.DeviceRamHelper.autoContextSizeForModel(
+                                    totalRamGb = uiState.totalRamGb,
+                                    modelFileName = uiState.modelSpec.fileName,
+                                    modelSizeBytes = uiState.modelSpec.expectedSizeBytes,
+                                ),
                             )
                             MetricsSectionCard(
                                 metrics = uiState.metrics,

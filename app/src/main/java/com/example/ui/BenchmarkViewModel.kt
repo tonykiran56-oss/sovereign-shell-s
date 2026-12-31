@@ -888,6 +888,14 @@ class BenchmarkViewModel(
   fun startOrResumeDownload(forceRestart: Boolean = false) {
     if (transferJob?.isActive == true) return
     val spec = _uiState.value.modelSpec
+    if (!spec.isDownloadMetadataComplete) {
+      _uiState.update {
+        it.copy(
+          transientMessage = "Скачивание ${spec.displayName} недоступно: не зафиксирована ревизия/SHA-256 (TODO). Импортируйте файл вручную.",
+        )
+      }
+      return
+    }
     val manager = activeModelManager(spec.id)
 
     transferJob = viewModelScope.launch {
@@ -1365,6 +1373,7 @@ class BenchmarkViewModel(
           modelPath = modelPath,
           backend = effectiveBackend,
           enableVision = VisionCapabilityHelper.supportsVision(targetSpec),
+          maxNumTokens = _uiState.value.generationParams.contextWindowOverride,
         )
         val actualBackendLabel = llmEngine.activeBackend?.label ?: effectiveBackend.label
         _uiState.update { state ->
@@ -1838,11 +1847,12 @@ class BenchmarkViewModel(
   }
 
   private fun currentModelContextLimit(spec: ModelSpec): Int {
-    return DeviceRamHelper.autoContextSizeForModel(
-      totalRamGb = totalRamGb,
-      modelFileName = spec.fileName,
-      modelSizeBytes = spec.expectedSizeBytes,
-    )
+    return _uiState.value.generationParams.contextWindowOverride
+      ?: DeviceRamHelper.autoContextSizeForModel(
+        totalRamGb = totalRamGb,
+        modelFileName = spec.fileName,
+        modelSizeBytes = spec.expectedSizeBytes,
+      )
   }
 
   private fun withCtxUsage(state: BenchmarkUiState): BenchmarkUiState {
@@ -2640,6 +2650,7 @@ class BenchmarkViewModel(
           val embStats = memoryDb.getEmbeddingStats(
             modelId = embeddingEngine.modelId,
             modelVersion = embeddingEngine.modelVersion,
+            expectedDims = embeddingEngine.outputDims,
           )
           val queryVector = if (embStats.indexedCount > 0) {
             runCatching {
@@ -3193,23 +3204,45 @@ class BenchmarkViewModel(
     val editor = modePrefs.edit()
       .putFloat(KEY_GEN_TEMPERATURE, clean.temperature.toFloat())
       .putInt(KEY_GEN_TOP_K, clean.topK)
+      .putFloat(KEY_GEN_TOP_P, clean.topP.toFloat())
     if (clean.maxOutputTokenOverride != null) {
       editor.putInt(KEY_GEN_MAX_OUTPUT_TOKENS, clean.maxOutputTokenOverride)
     } else {
       editor.remove(KEY_GEN_MAX_OUTPUT_TOKENS)
     }
+    if (clean.contextWindowOverride != null) {
+      editor.putInt(KEY_GEN_CONTEXT_TOKENS, clean.contextWindowOverride)
+    } else {
+      editor.remove(KEY_GEN_CONTEXT_TOKENS)
+    }
     editor.apply()
 
-    // Temperature & Top-K live on ConversationConfig.samplerConfig: recreate Conversation only (NOT Engine).
+    val contextChanged = previous.contextWindowOverride != clean.contextWindowOverride
+    // Temperature, Top-K & Top-P live on ConversationConfig.samplerConfig:
+    // recreate Conversation with initialMessages (NOT reloading Engine).
     val samplerChanged = kotlin.math.abs(previous.temperature - clean.temperature) >= 0.001 ||
-      previous.topK != clean.topK
-    if (samplerChanged) {
-      llmEngine.resetConversation()
-      if (_uiState.value.sessionHistory.isNotEmpty()) {
-        needsHistoryReplay = true
+      previous.topK != clean.topK ||
+      kotlin.math.abs(previous.topP - clean.topP) >= 0.001
+
+    _uiState.update { withCtxUsage(it.copy(generationParams = clean)) }
+
+    if (contextChanged) {
+      val currentState = _uiState.value
+      val installed = !currentState.localModel.absolutePath.isNullOrBlank()
+      if (currentState.isEngineLoaded && installed && !currentState.isTransferring) {
+        _uiState.update { it.copy(transientMessage = "Перезагрузка модели с новым контекстом (maxNumTokens)...") }
+        loadEngine(targetBackend = currentState.selectedBackend, targetSpec = currentState.modelSpec)
       }
+      return
     }
-    _uiState.update { it.copy(generationParams = clean) }
+
+    if (samplerChanged) {
+      val seedMessages = _uiState.value.sessionHistory
+        .filter { !it.isStreaming && it.response.isNotBlank() && it.source == ChatMessageSource.PHONE }
+        .takeLast(8)
+        .map { it.prompt to it.response }
+      llmEngine.resetConversation(seedMessages)
+    }
   }
 
   fun resetGenerationParams() {
@@ -3228,15 +3261,26 @@ class BenchmarkViewModel(
       GenerationParamsSettings.DEFAULT_TEMPERATURE.toFloat(),
     ).toDouble()
     val topK = modePrefs.getInt(KEY_GEN_TOP_K, GenerationParamsSettings.DEFAULT_TOP_K)
+    val topP = modePrefs.getFloat(
+      KEY_GEN_TOP_P,
+      GenerationParamsSettings.DEFAULT_TOP_P.toFloat(),
+    ).toDouble()
     val maxOut = if (modePrefs.contains(KEY_GEN_MAX_OUTPUT_TOKENS)) {
       modePrefs.getInt(KEY_GEN_MAX_OUTPUT_TOKENS, 0).takeIf { it > 0 }
+    } else {
+      null
+    }
+    val ctxOverride = if (modePrefs.contains(KEY_GEN_CONTEXT_TOKENS)) {
+      modePrefs.getInt(KEY_GEN_CONTEXT_TOKENS, 0).takeIf { it in GenerationParamsSettings.CONTEXT_WINDOW_PRESETS }
     } else {
       null
     }
     return GenerationParamsSettings(
       temperature = temp,
       topK = topK,
+      topP = topP,
       maxOutputTokenOverride = maxOut,
+      contextWindowOverride = ctxOverride,
     ).normalized()
   }
 
@@ -3445,7 +3489,9 @@ class BenchmarkViewModel(
     private const val KEY_AUTO_COMPRESS_75 = "auto_compress_75_enabled"
     private const val KEY_GEN_TEMPERATURE = "gen_param_temperature"
     private const val KEY_GEN_TOP_K = "gen_param_top_k"
+    private const val KEY_GEN_TOP_P = "gen_param_top_p"
     private const val KEY_GEN_MAX_OUTPUT_TOKENS = "gen_param_max_output_tokens"
+    private const val KEY_GEN_CONTEXT_TOKENS = "gen_param_context_tokens"
     private const val KEY_PROACTIVE_ENABLED = "proactive_enabled"
     private const val KEY_PROACTIVE_TEMP_ENABLED = "proactive_temp_enabled"
     private const val KEY_PROACTIVE_LOW_ENABLED = "proactive_low_enabled"

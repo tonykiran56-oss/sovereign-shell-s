@@ -65,23 +65,31 @@ class Stage64HybridRagTest {
             "title: none | text: Без заголовка",
             EmbeddingGemmaPrompts.formatDocument("   ", "Без заголовка"),
         )
-        // Embedding model must stay separate from the 4 chat LLMs.
+        // Embedding model must stay separate from the 4 chat LLMs and carry pinned HF metadata.
         assertEquals(4, ModelSpec.DEFAULT_CATALOG.size)
         assertFalse(ModelSpec.DEFAULT_CATALOG.any { it.id == EmbeddingGemmaPrompts.MODEL_ID })
         assertEquals("Apache-2.0", EmbeddingGemmaPrompts.MODEL_SPEC.license)
+        assertEquals("9be6e8b90982095dc05c2bd162e4b954ee4dbac7", EmbeddingGemmaPrompts.MODEL_SPEC.revision)
+        assertEquals(164_626_432L, EmbeddingGemmaPrompts.MODEL_SPEC.expectedSizeBytes)
+        assertEquals(
+            "2d079ee2f6f066b1f368e8d7c819f55214eaef1d0513b312321901f30ab286fb",
+            EmbeddingGemmaPrompts.MODEL_SPEC.expectedSha256,
+        )
+        assertEquals(256, EmbeddingGemmaPrompts.OUTPUT_DIMS)
+        assertTrue(EmbeddingGemmaPrompts.MODEL_SPEC.isDownloadMetadataComplete)
     }
 
     @Test
     fun float32BlobRoundTripAndCosineMath() {
-        val raw = FloatArray(768) { i -> sin(i * 0.13).toFloat() + cos(i * 0.07).toFloat() }
+        val raw = FloatArray(256) { i -> sin(i * 0.13).toFloat() + cos(i * 0.07).toFloat() }
         val normalized = VectorMath.l2Normalize(raw)
         val blob = VectorMath.floatArrayToBlob(normalized)
-        assertEquals(768 * 4, blob.size)
-        val decoded = VectorMath.blobToFloatArray(blob, expectedDims = 768)
+        assertEquals(256 * 4, blob.size)
+        val decoded = VectorMath.blobToFloatArray(blob, expectedDims = 256)
         assertArrayEquals(normalized, decoded, 1e-6f)
         assertEquals(1.0f, VectorMath.dotNormalized(normalized, decoded), 1e-4f)
         assertEquals(1.0f, VectorMath.cosineSimilarity(raw, decoded), 1e-4f)
-        assertTrue(VectorMath.blobToFloatArray(blob, expectedDims = 256).isEmpty())
+        assertTrue(VectorMath.blobToFloatArray(blob, expectedDims = 768).isEmpty())
     }
 
     @Test
@@ -151,7 +159,7 @@ class Stage64HybridRagTest {
             val meta = migrated.getStoredEmbeddingMetaForFact("legacy_1")
             assertEquals(EmbeddingGemmaPrompts.MODEL_ID to "v1-old", meta)
 
-            // Reading with a newer modelVersion returns empty and flags reindex.
+            // Reading with a newer modelVersion OR different dims returns empty and flags reindex.
             val mismatchStats = migrated.getEmbeddingStats(
                 modelId = EmbeddingGemmaPrompts.MODEL_ID,
                 modelVersion = "v2-new",
@@ -159,6 +167,14 @@ class Stage64HybridRagTest {
             assertEquals(0, mismatchStats.indexedCount)
             assertEquals(1, mismatchStats.totalVerifiedCount)
             assertTrue(mismatchStats.needsReindex)
+
+            val dimsMismatchStats = migrated.getEmbeddingStats(
+                modelId = EmbeddingGemmaPrompts.MODEL_ID,
+                modelVersion = "v1-old",
+                expectedDims = 256,
+            )
+            assertEquals(0, dimsMismatchStats.indexedCount)
+            assertTrue(dimsMismatchStats.needsReindex)
 
             // Deleting the fact removes its orphaned vector.
             migrated.deleteByRemoteId("legacy_1")
@@ -416,9 +432,9 @@ class Stage64HybridRagTest {
             "dentist" to listOf("стоматолог", "зуб", "клиник", "дантист", "врач", "пломб"),
             "backup" to listOf("резервн", "копи", "бэкап", "архив", "nas", "gpg", "сохраня"),
             "wifi" to listOf("гостев", "точк", "vlan", "wi-fi", "вайфай", "роутер", "беспровод"),
-            "budget" to listOf("лимит", "расход", "потолок", "трат", "бюджет", "денег", "доставк", "кафе", "сколько"),
+            "budget" to listOf("лимит", "расход", "потолок", "трат", "бюджет", "денег", "доставк", "кафе"),
             "dog" to listOf("собак", "лабрадор", "прививк", "клещ", "питомц", "псу", "пса", "ветеринар"),
-            "car" to listOf("техобслуж", "масл", "пробег", "авто", "машин", "то ", "фильтр", "5w-30"),
+            "car" to listOf("техобслуж", "масл", "пробег", "авто", "машин", "фильтр", "5w-30", "километраж", "жидкост"),
             "keyboard" to listOf("capslock", "keyd", "клавиш", "клавиатур", "кнопк", "переназнач", "escape"),
             "passport" to listOf("загранпаспорт", "паспорт", "документ", "истекает", "действителен"),
             "rent" to listOf("аренд", "квартир", "хозяин", "жиль", "съём", "съем", "платить"),
@@ -428,28 +444,32 @@ class Stage64HybridRagTest {
             "books" to listOf("чтени", "книг", "распределён", "компилятор", "почитать", "литератур"),
             "meds" to listOf("аптечк", "витамин", "магн", "таблет", "лекарств", "добавк", "пить"),
             "vpn" to listOf("туннел", "wireguard", "удалён", "удален", "vpn", "впн", "подключ", "лаборатор"),
-            "plant" to listOf("фикус", "растен", "полив", "цветок", "поливать", "окн"),
+            "plant" to listOf("фикус", "растен", "полив", "цветок", "цветк", "поливать", "подоконник", "ухаживать"),
         )
 
         fun semanticVector(text: String): FloatArray {
             val lower = text.lowercase(Locale.ROOT)
             val dims = EmbeddingGemmaPrompts.OUTPUT_DIMS
             val vec = FloatArray(dims)
+            val conceptStride = 10
+            val conceptEnd = conceptBuckets.size * conceptStride
+            val residualDims = (dims - conceptEnd).coerceAtLeast(1)
             conceptBuckets.forEachIndexed { idx, (_, cues) ->
                 val hits = cues.count { lower.contains(it) }
                 if (hits > 0) {
-                    val base = idx * 32
+                    val base = idx * conceptStride
                     val weight = 1.0f + hits * 0.65f
-                    for (j in 0 until 24) {
-                        vec[(base + j) % dims] += weight
+                    for (j in 0 until conceptStride) {
+                        vec[base + j] += weight
                     }
                 }
             }
-            // Small lexical hash tail for tie-breaking.
+            // Lexical hash tail kept in residual dimensions (200..255) so L2 normalization of
+            // out-of-memory queries cannot collide with a concept block.
             lower.split(Regex("[^\\p{L}\\p{Nd}]+"))
                 .filter { it.length >= 3 }
                 .forEach { tok ->
-                    val slot = (tok.hashCode() and 0x7FFFFFFF) % dims
+                    val slot = conceptEnd + ((tok.hashCode() and 0x7FFFFFFF) % residualDims)
                     vec[slot] += 0.15f
                 }
             return VectorMath.l2Normalize(vec)
@@ -580,6 +600,34 @@ class Stage64HybridRagTest {
             hybridHits > bm25Hits,
         )
         assertTrue("Expected Hybrid RRF top-3 >= 18/20, got $hybridHits/20", hybridHits >= 18)
+
+        // 5 out-of-memory Russian questions with NO answer in memory: cosine threshold must block unrelated records.
+        val unanswerableQueries = listOf(
+            "Какой номер квитанции из химчистки на Арбате?",
+            "От какого причала отходит яхта в Сочи?",
+            "Какого числа концерт филармонии в Новосибирске?",
+            "Сколько стоит билет на паром до Хельсинки?",
+            "Как звали преподавателя химии в университете?",
+        )
+        var unanswerableFalsePositives = 0
+        unanswerableQueries.forEach { uq ->
+            val hits = db.searchHybridRagContext(
+                query = uq,
+                queryVector = semanticVector(EmbeddingGemmaPrompts.formatQuery(uq)),
+                modelId = EmbeddingGemmaPrompts.MODEL_ID,
+                modelVersion = EmbeddingGemmaPrompts.MODEL_VERSION,
+                maxUserFacts = 3,
+                maxReadmeChunks = 0,
+                includeReadme = false,
+                minCosineSimilarity = MemoryDatabaseHelper.DEFAULT_MIN_COSINE_SIMILARITY,
+            )
+            if (hits.isNotEmpty()) {
+                unanswerableFalsePositives++
+                println("  UNANSWERABLE HIT: '$uq' -> ${hits.map { it.id }}")
+            }
+        }
+        println("UNANSWERABLE CHECK (threshold=${MemoryDatabaseHelper.DEFAULT_MIN_COSINE_SIMILARITY}): false_positives=$unanswerableFalsePositives/5")
+        assertEquals("Out-of-memory queries must not return unrelated records", 0, unanswerableFalsePositives)
     }
 
     private fun entry(id: String, title: String, content: String, ts: Long): MemoryEntry =

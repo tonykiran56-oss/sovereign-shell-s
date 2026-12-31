@@ -777,6 +777,7 @@ class MemoryDatabaseHelper(context: Context) :
         maxReadmeChunks: Int = 3,
         includeReadme: Boolean = true,
         rrfK: Int = VectorMath.DEFAULT_RRF_K,
+        minCosineSimilarity: Float = DEFAULT_MIN_COSINE_SIMILARITY,
     ): List<MemoryEntry> {
         if (queryVector == null || queryVector.isEmpty() || modelId.isBlank() || modelVersion.isBlank()) {
             return searchRagContext(
@@ -821,6 +822,7 @@ class MemoryDatabaseHelper(context: Context) :
             storedVectors
                 .filter { ReadmeRagIndexer.isRagSource(it.entry.source) }
                 .map { it.entry to VectorMath.dotNormalized(normalizedQuery, it.vector) }
+                .filter { it.second >= minCosineSimilarity }
                 .sortedWith(
                     compareByDescending<Pair<MemoryEntry, Float>> { it.second }
                         .thenByDescending { it.first.updatedAt }
@@ -835,6 +837,7 @@ class MemoryDatabaseHelper(context: Context) :
             storedVectors
                 .filterNot { ReadmeRagIndexer.isRagSource(it.entry.source) }
                 .map { it.entry to VectorMath.dotNormalized(normalizedQuery, it.vector) }
+                .filter { it.second >= minCosineSimilarity }
                 .sortedWith(
                     compareByDescending<Pair<MemoryEntry, Float>> { it.second }
                         .thenByDescending { it.first.updatedAt }
@@ -1005,6 +1008,7 @@ class MemoryDatabaseHelper(context: Context) :
         modelId: String,
         modelVersion: String,
         includeReadme: Boolean = true,
+        expectedDims: Int = 0,
     ): List<Pair<Long, MemoryEntry>> {
         val now = System.currentTimeMillis()
         val readmeClause = if (includeReadme) {
@@ -1016,7 +1020,7 @@ class MemoryDatabaseHelper(context: Context) :
             SELECT f.remote_id, f.title, f.fact, f.source, f.timestamp, f.updated_at, f.id,
                    COALESCE(f.status, 'verified'), COALESCE(f.confidence, 0.9),
                    COALESCE(f.expires_at, 0), f.generation_id,
-                   e.model_id, e.model_version, e.content_hash
+                   e.model_id, e.model_version, e.content_hash, e.dims
             FROM $TABLE_FACTS f
             LEFT JOIN $TABLE_FACT_EMBEDDINGS e ON e.fact_id = f.id
             WHERE LOWER(COALESCE(f.status, 'verified')) = 'verified'
@@ -1032,10 +1036,13 @@ class MemoryDatabaseHelper(context: Context) :
                 val storedModelId = if (cursor.isNull(11)) null else cursor.getString(11)
                 val storedVersion = if (cursor.isNull(12)) null else cursor.getString(12)
                 val storedHash = if (cursor.isNull(13)) null else cursor.getString(13)
+                val storedDims = if (cursor.isNull(14)) 0 else cursor.getInt(14)
                 val currentHash = VectorMath.contentHash(entry.title, entry.content)
+                val dimsMatch = expectedDims <= 0 || storedDims == expectedDims
                 val upToDate = storedModelId == modelId &&
                     storedVersion == modelVersion &&
-                    storedHash == currentHash
+                    storedHash == currentHash &&
+                    dimsMatch
                 if (!upToDate) {
                     pending.add(factId to entry)
                 }
@@ -1047,6 +1054,7 @@ class MemoryDatabaseHelper(context: Context) :
     fun getEmbeddingStats(
         modelId: String,
         modelVersion: String,
+        expectedDims: Int = 0,
     ): EmbeddingStats {
         val now = System.currentTimeMillis()
         val totalVerified = readableDatabase.rawQuery(
@@ -1061,7 +1069,7 @@ class MemoryDatabaseHelper(context: Context) :
         var freshIndexed = 0
         readableDatabase.rawQuery(
             """
-            SELECT f.title, f.fact, e.content_hash
+            SELECT f.title, f.fact, e.content_hash, e.dims
             FROM $TABLE_FACT_EMBEDDINGS e
             JOIN $TABLE_FACTS f ON f.id = e.fact_id
             WHERE e.model_id = ? AND e.model_version = ?
@@ -1074,7 +1082,9 @@ class MemoryDatabaseHelper(context: Context) :
                 val title = c.getString(0).orEmpty()
                 val fact = c.getString(1).orEmpty()
                 val storedHash = c.getString(2).orEmpty()
-                if (storedHash == VectorMath.contentHash(title, fact)) {
+                val storedDims = c.getInt(3)
+                val dimsMatch = expectedDims <= 0 || storedDims == expectedDims
+                if (dimsMatch && storedHash == VectorMath.contentHash(title, fact)) {
                     freshIndexed++
                 }
             }
@@ -1109,7 +1119,11 @@ class MemoryDatabaseHelper(context: Context) :
         )
     }
 
-    fun pruneOrphanedEmbeddings(modelId: String, modelVersion: String): Int {
+    fun pruneOrphanedEmbeddings(
+        modelId: String,
+        modelVersion: String,
+        expectedDims: Int = 0,
+    ): Int {
         val db = writableDatabase
         val orphans = pruneOrphanedEmbeddingsLocked(db)
         val wrongVersion = db.delete(
@@ -1117,7 +1131,16 @@ class MemoryDatabaseHelper(context: Context) :
             "model_id = ? AND model_version != ?",
             arrayOf(modelId, modelVersion),
         )
-        return orphans + wrongVersion
+        val wrongDims = if (expectedDims > 0) {
+            db.delete(
+                TABLE_FACT_EMBEDDINGS,
+                "model_id = ? AND dims != ?",
+                arrayOf(modelId, expectedDims.toString()),
+            )
+        } else {
+            0
+        }
+        return orphans + wrongVersion + wrongDims
     }
 
     private fun pruneOrphanedEmbeddingsLocked(db: SQLiteDatabase): Int {
@@ -1226,6 +1249,10 @@ class MemoryDatabaseHelper(context: Context) :
         return results
     }
 
+    /**
+     * True Kotlin Okapi BM25 fallback (`k1 = 1.2`, `b = 0.75`, smooth IDF, title boost 2.0x)
+     * used automatically when SQLite FTS5 is not compiled into the device/JVM SQLite runtime.
+     */
     private fun scoreEntries(
         pool: List<MemoryEntry>,
         query: String,
@@ -1236,35 +1263,71 @@ class MemoryDatabaseHelper(context: Context) :
 
         val lowerQuery = query.lowercase(Locale.ROOT)
         val broadRecall = BROAD_RECALL_HINTS.any { lowerQuery.contains(it) }
-        val queryTokens = tokenize(lowerQuery)
-        if (queryTokens.isEmpty() || (broadRecall && fallbackRecentCount > 0)) {
+        val queryTerms = tokenizeList(lowerQuery).distinct()
+        if (queryTerms.isEmpty() || (broadRecall && fallbackRecentCount > 0)) {
             return if (fallbackRecentCount > 0) pool.take(limit) else emptyList()
         }
 
-        val scored = pool.map { entry ->
-            val titleLower = entry.title.lowercase(Locale.ROOT)
-            val haystack = "$titleLower ${entry.content.lowercase(Locale.ROOT)}"
-            val entryTokens = tokenize(haystack)
-            val titleTokens = tokenize(titleLower)
-            var score = 0.0
-            for (qt in queryTokens) {
-                val stem = if (qt.length >= 5) qt.take(qt.length - 2) else if (qt.length >= 4) qt.take(qt.length - 1) else qt
-                if (qt in titleTokens) {
-                    score += 4.5
-                } else if (qt in entryTokens) {
-                    score += 3.0
-                } else if (stem.length >= 3 && haystack.contains(stem)) {
-                    score += 1.6
-                }
+        val k1 = BM25_K1
+        val b = BM25_B
+        val titleBoost = BM25_TITLE_BOOST
+
+        data class DocStats(
+            val entry: MemoryEntry,
+            val termFreqs: Map<String, Double>,
+            val length: Double,
+        )
+
+        val docs = pool.map { entry ->
+            val titleTokens = tokenizeList(entry.title.lowercase(Locale.ROOT))
+            val bodyTokens = tokenizeList(entry.content.lowercase(Locale.ROOT))
+            val freqs = HashMap<String, Double>(titleTokens.size + bodyTokens.size)
+            for (t in titleTokens) {
+                val stem = stemForPrefix(t)
+                freqs[stem] = (freqs[stem] ?: 0.0) + titleBoost
             }
-            val recencyBoost = (entry.updatedAt / 1_000_000_000_000.0).coerceAtMost(0.4)
-            val confidenceWeight = 0.5 + entry.confidence.coerceIn(0.0, 1.0)
-            entry to (if (score > 0.0) (score + recencyBoost) * confidenceWeight else 0.0)
+            for (t in bodyTokens) {
+                val stem = stemForPrefix(t)
+                freqs[stem] = (freqs[stem] ?: 0.0) + 1.0
+            }
+            val length = (titleTokens.size * titleBoost + bodyTokens.size).coerceAtLeast(1.0)
+            DocStats(entry = entry, termFreqs = freqs, length = length)
+        }
+
+        val nDocs = docs.size.toDouble()
+        val avgDl = docs.sumOf { it.length } / nDocs.coerceAtLeast(1.0)
+        val queryStems = queryTerms.map { stemForPrefix(it) }.distinct()
+
+        // Document frequency across corpus for each query stem.
+        val dfMap = HashMap<String, Int>(queryStems.size)
+        for (qStem in queryStems) {
+            var df = 0
+            for (doc in docs) {
+                if ((doc.termFreqs[qStem] ?: 0.0) > 0.0) df++
+            }
+            dfMap[qStem] = df
+        }
+
+        val scored = docs.map { doc ->
+            var bm25 = 0.0
+            for (qStem in queryStems) {
+                val tf = doc.termFreqs[qStem] ?: 0.0
+                if (tf <= 0.0) continue
+                val df = (dfMap[qStem] ?: 0).toDouble()
+                val idf = kotlin.math.ln(((nDocs - df + 0.5) / (df + 0.5)) + 1.0)
+                val denom = tf + k1 * (1.0 - b + b * (doc.length / avgDl))
+                bm25 += idf * ((tf * (k1 + 1.0)) / denom)
+            }
+            val confidenceWeight = 0.5 + doc.entry.confidence.coerceIn(0.0, 1.0)
+            doc.entry to (if (bm25 > 0.0) bm25 * confidenceWeight else 0.0)
         }
 
         val matched = scored
             .filter { it.second > 0.0 }
-            .sortedByDescending { it.second }
+            .sortedWith(
+                compareByDescending<Pair<MemoryEntry, Double>> { it.second }
+                    .thenByDescending { it.first.updatedAt }
+            )
             .map { it.first }
             .take(limit)
 
@@ -1299,17 +1362,22 @@ class MemoryDatabaseHelper(context: Context) :
         return sdf.format(Date(timeMs))
     }
 
-    private fun tokenize(text: String): Set<String> {
+    private fun tokenize(text: String): Set<String> = tokenizeList(text).toSet()
+
+    private fun tokenizeList(text: String): List<String> {
         return text
             .split(Regex("[^\\p{L}\\p{Nd}_]+"))
             .map { it.trim() }
             .filter { it.length >= 3 && it !in STOP_WORDS }
-            .toSet()
     }
 
     companion object {
         const val DB_NAME = "memory.db"
         const val DB_VERSION = 4
+        const val DEFAULT_MIN_COSINE_SIMILARITY = 0.30f
+        const val BM25_K1 = 1.2
+        const val BM25_B = 0.75
+        const val BM25_TITLE_BOOST = 2.0
         private const val TABLE_FACTS = "facts"
         private const val TABLE_FACTS_FTS = "facts_fts"
         private const val TABLE_FACT_EMBEDDINGS = "fact_embeddings"
@@ -1362,8 +1430,12 @@ class MemoryDatabaseHelper(context: Context) :
 
         private val STOP_WORDS = setOf(
             "что", "как", "где", "когда", "это", "или", "для", "при", "про", "без", "над", "под",
-            "мне", "меня", "мой", "моя", "мои", "ты", "вы", "они", "она", "оно", "the", "and",
-            "for", "with", "that", "this", "from", "are", "was", "have"
+            "мне", "меня", "мой", "моя", "мои", "ты", "вы", "они", "она", "оно",
+            "какой", "какая", "какое", "какие", "какого", "сколько", "куда", "откуда", "почему",
+            "зачем", "чей", "кто", "можно", "нужно", "надо", "очень", "этот", "этой", "этого",
+            "свой", "своя", "свои", "тебя", "есть", "быть", "был", "была", "были", "через", "после",
+            "перед", "числа", "стоит", "уже", "еще", "ещё", "так", "там", "тут", "здесь",
+            "the", "and", "for", "with", "that", "this", "from", "are", "was", "have"
         )
     }
 }

@@ -12,6 +12,7 @@ import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.google.ai.edge.litertlm.ThinkingConfig
 import com.google.ai.edge.litertlm.ToolChoice
@@ -55,6 +56,9 @@ class LiteRtEngine(
   @Volatile
   private var activeGenerationDone: CompletableDeferred<Unit>? = null
 
+  @Volatile
+  private var pendingInitialMessages: List<Pair<String, String>> = emptyList()
+
   override val isInitialized: Boolean
     get() = initializedFlag.get() && engine != null && !engineClosedFlag.get()
 
@@ -65,12 +69,24 @@ class LiteRtEngine(
     get() = generatingFlag.get()
 
   override suspend fun load(modelPath: String, backend: ComputeBackend): Long =
-    load(modelPath = modelPath, backend = backend, enableVision = false)
+    load(modelPath = modelPath, backend = backend, enableVision = false, maxNumTokens = null)
 
   override suspend fun load(
     modelPath: String,
     backend: ComputeBackend,
     enableVision: Boolean,
+  ): Long = load(
+    modelPath = modelPath,
+    backend = backend,
+    enableVision = enableVision,
+    maxNumTokens = null,
+  )
+
+  override suspend fun load(
+    modelPath: String,
+    backend: ComputeBackend,
+    enableVision: Boolean,
+    maxNumTokens: Int?,
   ): Long =
     withContext(Dispatchers.IO) {
       lifecycleMutex.withLock {
@@ -94,6 +110,7 @@ class LiteRtEngine(
           modelPath = modelPath,
           backend = nativeBackend,
           visionBackend = if (enableVision) nativeBackend else null,
+          maxNumTokens = maxNumTokens,
           maxNumImages = if (enableVision) 1 else null,
           cacheDir = context.cacheDir.path,
         )
@@ -292,6 +309,12 @@ class LiteRtEngine(
   }
 
   override fun resetConversation() {
+    pendingInitialMessages = emptyList()
+    conversationNeedsReset.set(true)
+  }
+
+  override fun resetConversation(initialMessages: List<Pair<String, String>>) {
+    pendingInitialMessages = initialMessages
     conversationNeedsReset.set(true)
   }
 
@@ -318,9 +341,19 @@ class LiteRtEngine(
 
       closeConversationLocked()
 
+      val seedPairs = pendingInitialMessages
+      pendingInitialMessages = emptyList()
+      val initialMessages = buildList {
+        seedPairs.forEach { (userText, modelText) ->
+          if (userText.isNotBlank()) add(Message.user(Contents.of(userText)))
+          if (modelText.isNotBlank()) add(Message.model(Contents.of(modelText)))
+        }
+      }
+
       val newConversation = activeEngine.createConversation(
         ConversationConfig(
           systemInstruction = Contents.of(SYSTEM_INSTRUCTION),
+          initialMessages = initialMessages,
           samplerConfig = SamplerConfig(
             topK = generationConfig.topK,
             topP = generationConfig.topP,

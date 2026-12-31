@@ -367,7 +367,7 @@ fun MemorySettingsSectionBody(
             ) {
                 InfoKeyValueRow(
                     key = "База SQLite",
-                    value = if (memoryState.fts5Ready) "FTS5 + BM25" else "Fallback",
+                    value = if (memoryState.fts5Ready) "FTS5 + BM25" else "Okapi BM25 (Kotlin)",
                 )
                 InfoKeyValueRow(
                     key = "Записей всего",
@@ -751,7 +751,7 @@ private fun HybridRagEmbeddingCard(
                         color = TextPrimary,
                     )
                     Text(
-                        text = "EmbeddingGemma 2 Text 270M • ~165 МБ • Apache-2.0",
+                        text = "EmbeddingGemma 2 Text 270M • ${ByteFormatter.formatBytes(EmbeddingGemmaPrompts.MODEL_SIZE_BYTES)} • 256d • rev ${EmbeddingGemmaPrompts.MODEL_REVISION.take(7)}",
                         style = MaterialTheme.typography.labelSmall,
                         color = TextMuted,
                         maxLines = 1,
@@ -874,7 +874,11 @@ private fun HybridRagEmbeddingCard(
                                 modifier = Modifier.size(18.dp),
                             )
                             Spacer(Modifier.width(6.dp))
-                            Text(text = "Скачать (~165 МБ)", color = TextPrimary, maxLines = 1)
+                            Text(
+                                text = "Скачать (${ByteFormatter.formatBytes(EmbeddingGemmaPrompts.MODEL_SIZE_BYTES)})",
+                                color = TextPrimary,
+                                maxLines = 1,
+                            )
                         }
                     }
                     else -> {
