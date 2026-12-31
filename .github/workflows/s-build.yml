@@ -97,6 +97,13 @@ jobs:
         run: |
           mkdir -p app/src/main/assets/licenses
           cp LICENSE licenses/*.txt app/src/main/assets/licenses/
+      
+      - name: Cache Robolectric
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-sdk36-v1
+
       - name: Build debug APK
         run: gradle testDebugUnitTest assembleDebug
 
